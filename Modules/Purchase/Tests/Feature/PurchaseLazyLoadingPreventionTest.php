@@ -639,4 +639,269 @@ class PurchaseLazyLoadingPreventionTest extends TestCase
         $response->assertSee('#CBC-TEST-001');
         $response->assertSee('Asal Konsinyasi');
     }
+
+    public function test_receivings_list_and_purchase_show_render_orphan_detail_without_lazy_loading(): void
+    {
+        $purchase = Purchase::create([
+            'date' => now()->toDateString(),
+            'due_date' => now()->addDays(7)->toDateString(),
+            'reference' => 'PO-ORPHAN-001',
+            'supplier_id' => $this->supplier->id,
+            'supplier_name' => $this->supplier->supplier_name,
+            'status' => Purchase::STATUS_APPROVED,
+            'payment_status' => 'Unpaid',
+            'payment_method' => 'Cash',
+            'total_amount' => 10000,
+            'paid_amount' => 0,
+            'due_amount' => 10000,
+            'setting_id' => $this->setting->id,
+        ]);
+
+        $poDetail = PurchaseDetail::create([
+            'purchase_id' => $purchase->id,
+            'product_id' => $this->product->id,
+            'product_name' => $this->product->product_name,
+            'product_code' => $this->product->product_code,
+            'quantity' => 5,
+            'price' => 2000,
+            'unit_price' => 2000,
+            'sub_total' => 10000,
+            'product_discount_amount' => 0,
+            'product_tax_amount' => 0,
+        ]);
+
+        // Normal receipt
+        $normalNote = ReceivedNote::create([
+            'po_id' => $purchase->id,
+            'location_id' => $this->location->id,
+            'date' => now()->toDateString(),
+            'status' => ReceivedNote::STATUS_PENDING,
+            'external_delivery_number' => 'SJ-NORMAL-001',
+        ]);
+        ReceivedNoteDetail::create([
+            'received_note_id' => $normalNote->id,
+            'po_detail_id' => $poDetail->id,
+            'product_id' => $this->product->id,
+            'product_name' => $this->product->product_name,
+            'quantity_received' => 2,
+        ]);
+
+        // Rejected receipt with orphaned detail (po_detail_id, product_id, product_name all NULL)
+        $orphanNote = ReceivedNote::create([
+            'po_id' => $purchase->id,
+            'location_id' => $this->location->id,
+            'date' => now()->toDateString(),
+            'status' => ReceivedNote::STATUS_REJECTED,
+            'external_delivery_number' => 'SJ-ORPHAN-001',
+        ]);
+        ReceivedNoteDetail::create([
+            'received_note_id' => $orphanNote->id,
+            'po_detail_id' => null,
+            'product_id' => null,
+            'product_name' => null,
+            'quantity_received' => 1,
+        ]);
+
+        $listResponse = $this->actingAs($this->user)
+            ->withSession(['setting_id' => $this->setting->id])
+            ->get('/receivings/list');
+
+        $listResponse->assertStatus(200);
+        $listResponse->assertSee('Unknown');
+
+        $showResponse = $this->actingAs($this->user)
+            ->withSession(['setting_id' => $this->setting->id])
+            ->get(route('purchases.show', $purchase->id));
+
+        $showResponse->assertStatus(200);
+        $showResponse->assertSee('Unknown');
+    }
+
+    public function test_display_product_name_returns_null_without_lazy_loading_when_orphan_and_unloaded(): void
+    {
+        $purchase = Purchase::create([
+            'date' => now()->toDateString(),
+            'due_date' => now()->addDays(7)->toDateString(),
+            'reference' => 'PO-ORPHAN-UNIT-001',
+            'supplier_id' => $this->supplier->id,
+            'supplier_name' => $this->supplier->supplier_name,
+            'status' => Purchase::STATUS_APPROVED,
+            'payment_status' => 'Unpaid',
+            'payment_method' => 'Cash',
+            'total_amount' => 10000,
+            'paid_amount' => 0,
+            'due_amount' => 10000,
+            'setting_id' => $this->setting->id,
+        ]);
+
+        $note = ReceivedNote::create([
+            'po_id' => $purchase->id,
+            'location_id' => $this->location->id,
+            'date' => now()->toDateString(),
+            'status' => ReceivedNote::STATUS_REJECTED,
+            'external_delivery_number' => 'SJ-ORPHAN-UNIT-001',
+        ]);
+
+        $created = ReceivedNoteDetail::create([
+            'received_note_id' => $note->id,
+            'po_detail_id' => null,
+            'product_id' => null,
+            'product_name' => null,
+            'quantity_received' => 1,
+        ]);
+
+        $fresh = ReceivedNoteDetail::findOrFail($created->id);
+
+        $this->assertNull($fresh->display_product_name);
+        $this->assertNull($fresh->display_product_code);
+    }
+
+    public function test_approve_receiving_with_multiple_existing_product_stocks_does_not_lazy_load_and_resolves_low_stock_notification(): void
+    {
+        foreach (['purchases.receive', 'purchases.receive.approval', 'access_products'] as $perm) {
+            Permission::findOrCreate($perm, 'web');
+        }
+        $this->user->givePermissionTo(['purchases.receive', 'purchases.receive.approval', 'access_products']);
+
+        $productA = Product::create([
+            'product_name' => 'Multi Stock A',
+            'product_code' => 'MSA-001',
+            'product_unit' => 'PCS',
+            'product_cost' => 1000,
+            'product_price' => 2000,
+            'product_quantity' => 2,
+            'product_stock_alert' => 5,
+            'setting_id' => $this->setting->id,
+            'category_id' => $this->product->category_id,
+            'unit_id' => $this->unitPcs->id,
+            'base_unit_id' => $this->unitPcs->id,
+            'stock_managed' => true,
+            'serial_number_required' => false,
+        ]);
+
+        $productB = Product::create([
+            'product_name' => 'Multi Stock B',
+            'product_code' => 'MSB-001',
+            'product_unit' => 'PCS',
+            'product_cost' => 1000,
+            'product_price' => 2000,
+            'product_quantity' => 10,
+            'product_stock_alert' => 5,
+            'setting_id' => $this->setting->id,
+            'category_id' => $this->product->category_id,
+            'unit_id' => $this->unitPcs->id,
+            'base_unit_id' => $this->unitPcs->id,
+            'stock_managed' => true,
+            'serial_number_required' => false,
+        ]);
+
+        $stockA = ProductStock::create([
+            'product_id' => $productA->id,
+            'location_id' => $this->location->id,
+            'quantity' => 2,
+            'quantity_tax' => 0,
+            'quantity_non_tax' => 2,
+            'broken_quantity' => 0,
+            'broken_quantity_tax' => 0,
+            'broken_quantity_non_tax' => 0,
+        ]);
+
+        $stockB = ProductStock::create([
+            'product_id' => $productB->id,
+            'location_id' => $this->location->id,
+            'quantity' => 10,
+            'quantity_tax' => 0,
+            'quantity_non_tax' => 10,
+            'broken_quantity' => 0,
+            'broken_quantity_tax' => 0,
+            'broken_quantity_non_tax' => 0,
+        ]);
+
+        // Seed an open location low-stock notification for Product A (currently at 2 <= alert 5)
+        app(\App\Services\Notification\StockNotificationService::class)
+            ->createLocationStockNotifications($stockA, 2.0);
+
+        $this->assertDatabaseHas('notifications', [
+            'category' => 'stock',
+            'type' => 'location_low_stock',
+            'source_type' => ProductStock::class,
+            'source_id' => $stockA->id,
+            'resolved_at' => null,
+        ]);
+
+        $purchase = Purchase::create([
+            'date' => now()->toDateString(),
+            'due_date' => now()->addDays(7)->toDateString(),
+            'reference' => 'PO-MULTISTOCK-001',
+            'supplier_id' => $this->supplier->id,
+            'supplier_name' => $this->supplier->supplier_name,
+            'status' => Purchase::STATUS_APPROVED,
+            'payment_status' => 'Unpaid',
+            'payment_method' => 'Cash',
+            'total_amount' => 15000,
+            'paid_amount' => 0,
+            'due_amount' => 15000,
+            'setting_id' => $this->setting->id,
+        ]);
+
+        $detailA = PurchaseDetail::create([
+            'purchase_id' => $purchase->id,
+            'product_id' => $productA->id,
+            'product_name' => $productA->product_name,
+            'product_code' => $productA->product_code,
+            'quantity' => 10,
+            'price' => 1000,
+            'unit_price' => 1000,
+            'sub_total' => 10000,
+            'product_discount_amount' => 0,
+            'product_tax_amount' => 0,
+        ]);
+
+        $detailB = PurchaseDetail::create([
+            'purchase_id' => $purchase->id,
+            'product_id' => $productB->id,
+            'product_name' => $productB->product_name,
+            'product_code' => $productB->product_code,
+            'quantity' => 5,
+            'price' => 1000,
+            'unit_price' => 1000,
+            'sub_total' => 5000,
+            'product_discount_amount' => 0,
+            'product_tax_amount' => 0,
+        ]);
+
+        $this->actingAs($this->user)
+            ->withSession(['setting_id' => $this->setting->id])
+            ->post(route('purchases.storeReceive', $purchase->id), [
+                'location_id' => $this->location->id,
+                'external_delivery_number' => 'SJ-MULTISTOCK-001',
+                'received' => [
+                    $detailA->id => 10,
+                    $detailB->id => 5,
+                ],
+                'received_unit' => [
+                    $detailA->id => 'base',
+                    $detailB->id => 'base',
+                ],
+            ])
+            ->assertSessionHasNoErrors();
+
+        $note = ReceivedNote::where('po_id', $purchase->id)->firstOrFail();
+
+        $this->actingAs($this->user)
+            ->withSession(['setting_id' => $this->setting->id])
+            ->post(route('receivings.approve', $note->id))
+            ->assertRedirect();
+
+        $this->assertSame(ReceivedNote::STATUS_APPROVED, $note->fresh()->status);
+        $this->assertEquals(12.0, (float) $stockA->fresh()->quantity);
+        $this->assertEquals(15.0, (float) $stockB->fresh()->quantity);
+        $this->assertSame(
+            0,
+            \App\Models\Notification::where('source_type', ProductStock::class)
+                ->where('source_id', $stockA->id)
+                ->whereNull('resolved_at')
+                ->count()
+        );
+    }
 }

@@ -1007,4 +1007,175 @@ class ConsignmentFeatureAndGovernanceTest extends TestCase
         $responseWithOld->assertSee('SN-OLD-1');
         $responseWithOld->assertSee('SN-OLD-2');
     }
+
+    public function test_consignment_receiving_reactivates_purchase_cancelled_serial_and_enforces_eligibility()
+    {
+        $serializedProduct = Product::create([
+            'product_name' => 'Consignment Serial Product',
+            'product_code' => 'CSN-SER-01',
+            'product_quantity' => 0,
+            'product_cost' => 150000,
+            'product_price' => 200000,
+            'stock_managed' => true,
+            'setting_id' => $this->setting->id,
+        ]);
+        $serializedProduct->forceFill(['serial_number_required' => true])->save();
+
+        $serial = \Modules\Product\Entities\ProductSerialNumber::create([
+            'product_id' => $serializedProduct->id,
+            'serial_number' => 'SN-PURCH-CANCEL-CONS-1',
+            'status' => \Modules\Product\Entities\ProductSerialNumber::STATUS_RECEIVING_CANCELLED,
+            'location_id' => $this->consignmentLocation->id,
+            'is_broken' => false,
+            'is_in_return_process' => false,
+        ]);
+        \Modules\Product\Entities\SerialNumberHistory::create([
+            'product_serial_number_id' => $serial->id,
+            'event_type' => \Modules\Product\Entities\SerialNumberHistory::EVENT_PURCHASE_RECEIVING_CANCELLED,
+            'location_id' => $this->consignmentLocation->id,
+            'reference_type' => \Modules\Purchase\Entities\ReceivedNoteDetail::class,
+            'reference_id' => 99999,
+            'user_id' => $this->user->id,
+        ]);
+
+        $receival = ConsignmentReferenceService::createReceivalWithReference([
+            'setting_id' => $this->setting->id,
+            'supplier_id' => $this->supplier->id,
+            'date' => now()->toDateString(),
+            'status' => ConsignmentReceival::STATUS_APPROVED,
+        ]);
+        $line = ConsignmentReceivalLine::create([
+            'consignment_receival_id' => $receival->id,
+            'product_id' => $serializedProduct->id,
+            'product_name' => $serializedProduct->product_name,
+            'product_code' => $serializedProduct->product_code,
+            'quantity' => 1,
+            'unit_cost' => 150000,
+            'unit_dpp' => 150000,
+            'subtotal_cost' => 150000,
+            'total_cost' => 150000,
+            'is_serialized' => true,
+        ]);
+
+        $receivingService = app(\Modules\Consignment\Services\ConsignmentReceivingService::class);
+        $receiving = $receivingService->createPendingReceiving($receival, [
+            'location_id' => $this->consignmentLocation->id,
+            'date' => now()->toDateString(),
+            'details' => [
+                $line->id => [
+                    'quantity_received' => 1,
+                    'serial_numbers' => ['SN-PURCH-CANCEL-CONS-1'],
+                ],
+            ],
+        ], $this->user->id);
+
+        $receivingService->approveReceiving($receiving, $this->user->id);
+
+        $serial->refresh();
+        $this->assertSame(\Modules\Product\Entities\ProductSerialNumber::STATUS_ACTIVE, $serial->status);
+        $this->assertSame($this->consignmentLocation->id, $serial->location_id);
+        $this->assertDatabaseHas('serial_number_histories', [
+            'product_serial_number_id' => $serial->id,
+            'event_type' => \Modules\Product\Entities\SerialNumberHistory::EVENT_PURCHASE_RECEIVING_CANCELLED,
+            'reference_id' => 99999,
+        ]);
+        $this->assertDatabaseHas('serial_number_histories', [
+            'product_serial_number_id' => $serial->id,
+            'event_type' => \Modules\Product\Entities\SerialNumberHistory::EVENT_RECEIVED,
+            'reference_type' => \Modules\Consignment\Entities\ConsignmentReceivingDetail::class,
+            'reference_id' => $receiving->details()->first()->id,
+        ]);
+
+        // Broken and return-in-process cancelled serials must be rejected at submission
+        $brokenSerial = \Modules\Product\Entities\ProductSerialNumber::create([
+            'product_id' => $serializedProduct->id,
+            'serial_number' => 'SN-PURCH-CANCEL-BROKEN',
+            'status' => \Modules\Product\Entities\ProductSerialNumber::STATUS_RECEIVING_CANCELLED,
+            'location_id' => $this->consignmentLocation->id,
+            'is_broken' => true,
+            'is_in_return_process' => false,
+        ]);
+        $receivalBroken = ConsignmentReferenceService::createReceivalWithReference([
+            'setting_id' => $this->setting->id,
+            'supplier_id' => $this->supplier->id,
+            'date' => now()->toDateString(),
+            'status' => ConsignmentReceival::STATUS_APPROVED,
+        ]);
+        $lineBroken = ConsignmentReceivalLine::create([
+            'consignment_receival_id' => $receivalBroken->id,
+            'product_id' => $serializedProduct->id,
+            'product_name' => $serializedProduct->product_name,
+            'product_code' => $serializedProduct->product_code,
+            'quantity' => 1,
+            'unit_cost' => 150000,
+            'unit_dpp' => 150000,
+            'subtotal_cost' => 150000,
+            'total_cost' => 150000,
+            'is_serialized' => true,
+        ]);
+        try {
+            $receivingService->createPendingReceiving($receivalBroken, [
+                'location_id' => $this->consignmentLocation->id,
+                'date' => now()->toDateString(),
+                'details' => [
+                    $lineBroken->id => [
+                        'quantity_received' => 1,
+                        'serial_numbers' => [$brokenSerial->serial_number],
+                    ],
+                ],
+            ], $this->user->id);
+            $this->fail('Expected broken RECEIVING_CANCELLED serial to be rejected.');
+        } catch (\Exception $e) {
+            $this->assertStringContainsString('rusak', $e->getMessage());
+        }
+
+        // Serial reactivated elsewhere before consignment approval must be rejected atomically
+        $raceSerial = \Modules\Product\Entities\ProductSerialNumber::create([
+            'product_id' => $serializedProduct->id,
+            'serial_number' => 'SN-PURCH-CANCEL-RACE',
+            'status' => \Modules\Product\Entities\ProductSerialNumber::STATUS_RECEIVING_CANCELLED,
+            'location_id' => $this->consignmentLocation->id,
+            'is_broken' => false,
+            'is_in_return_process' => false,
+        ]);
+        $receivalRace = ConsignmentReferenceService::createReceivalWithReference([
+            'setting_id' => $this->setting->id,
+            'supplier_id' => $this->supplier->id,
+            'date' => now()->toDateString(),
+            'status' => ConsignmentReceival::STATUS_APPROVED,
+        ]);
+        $lineRace = ConsignmentReceivalLine::create([
+            'consignment_receival_id' => $receivalRace->id,
+            'product_id' => $serializedProduct->id,
+            'product_name' => $serializedProduct->product_name,
+            'product_code' => $serializedProduct->product_code,
+            'quantity' => 1,
+            'unit_cost' => 150000,
+            'unit_dpp' => 150000,
+            'subtotal_cost' => 150000,
+            'total_cost' => 150000,
+            'is_serialized' => true,
+        ]);
+        $pendingRaceReceiving = $receivingService->createPendingReceiving($receivalRace, [
+            'location_id' => $this->consignmentLocation->id,
+            'date' => now()->toDateString(),
+            'details' => [
+                $lineRace->id => [
+                    'quantity_received' => 1,
+                    'serial_numbers' => ['SN-PURCH-CANCEL-RACE'],
+                ],
+            ],
+        ], $this->user->id);
+
+        // Simulate another receiving reactivating the serial before approval
+        $raceSerial->update(['status' => \Modules\Product\Entities\ProductSerialNumber::STATUS_ACTIVE]);
+
+        try {
+            $receivingService->approveReceiving($pendingRaceReceiving, $this->user->id);
+            $this->fail('Expected approval to reject serial reactivated elsewhere.');
+        } catch (\Exception $e) {
+            $this->assertStringContainsString('tidak lagi valid', $e->getMessage());
+        }
+        $this->assertSame(\Modules\Consignment\Entities\ConsignmentReceiving::STATUS_PENDING, $pendingRaceReceiving->fresh()->status);
+    }
 }

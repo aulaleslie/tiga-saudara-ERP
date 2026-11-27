@@ -1,9 +1,11 @@
 @php($options = $this->filteredOptions)
+@php($displayError = $this->displayError)
 
 <div class="d-flex">
     <div class="flex-grow-1 position-relative" wire:click.away="closeDropdown">
         <button type="button"
-                class="form-control d-flex justify-content-between align-items-center text-start @if($error) is-invalid @endif"
+                data-location-dropdown-trigger
+                class="form-control d-flex justify-content-between align-items-center text-start @if($displayError) is-invalid @endif"
                 wire:click="toggleDropdown">
             <span class="{{ $selectedLabel ? '' : 'text-muted' }} text-truncate me-2" title="{{ $selectedLabel ?? $placeholder }}">
                 {{ $selectedLabel ?? $placeholder }}
@@ -43,8 +45,8 @@
 
         <input type="hidden" name="{{ $formName ?? $name }}" value="{{ $selected ?? '' }}">
 
-        @if($error)
-            <div class="text-danger small mt-1">{{ $error }}</div>
+        @if($displayError)
+            <div class="text-danger small mt-1">{{ $displayError }}</div>
         @endif
     </div>
 

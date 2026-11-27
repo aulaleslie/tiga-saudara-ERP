@@ -111,12 +111,12 @@ class PurchaseStoreReceiveValidationTest extends TestCase
         ]);
     }
 
-    private function createPurchase($product, $qty = 1)
+    private function createPurchase($product, $qty = 1, $reference = null)
     {
         $purchase = Purchase::create([
             'date' => now()->format('Y-m-d'),
             'due_date' => now()->format('Y-m-d'),
-            'reference' => 'PO-001',
+            'reference' => $reference ?? ('PO-' . uniqid()),
             'supplier_id' => $this->supplier->id,
             'tax_percentage' => 0,
             'tax_amount' => 0,
@@ -179,6 +179,26 @@ class PurchaseStoreReceiveValidationTest extends TestCase
     }
 
     /** @test */
+    public function it_renders_missing_location_error_and_invalid_state_after_redirect_to_receive_page()
+    {
+        $product = $this->createProduct();
+        list($purchase, $detail) = $this->createPurchase($product, 1);
+
+        $response = $this->from(route('purchases.receive', $purchase->id))
+            ->followingRedirects()
+            ->post(route('purchases.storeReceive', $purchase->id), [
+                'received' => [$detail->id => 1],
+                'location_id' => '',
+                'external_delivery_number' => 'DEL-REDIRECT-001',
+            ]);
+
+        $response->assertOk();
+        $response->assertSee('Lokasi wajib dipilih.');
+        $response->assertSee('is-invalid', false);
+        $response->assertSee('data-location-dropdown-trigger', false);
+    }
+
+    /** @test */
     public function it_rejects_receiving_with_all_zero_quantities()
     {
         $product1 = $this->createProduct();
@@ -226,5 +246,132 @@ class PurchaseStoreReceiveValidationTest extends TestCase
         $this->assertDatabaseMissing('received_notes', [
             'po_id' => $purchase->id,
         ]);
+    }
+
+    /** @test */
+    public function it_allows_reusing_external_delivery_number_from_cancelled_receipt_and_preserves_cancelled_history()
+    {
+        $product = $this->createProduct();
+        $product->forceFill(['serial_number_required' => false])->save();
+        list($purchase, $detail) = $this->createPurchase($product, 2);
+
+        $cancelledNote = ReceivedNote::create([
+            'po_id' => $purchase->id,
+            'location_id' => $this->location->id,
+            'received_by' => $this->user->id,
+            'date' => now()->format('Y-m-d'),
+            'status' => ReceivedNote::STATUS_CANCELLED,
+            'external_delivery_number' => 'SJ-CANCEL-001',
+            'cancelled_at' => now()->subMinute(),
+            'cancelled_by' => $this->user->id,
+            'cancellation_reason' => 'Wrong warehouse',
+        ]);
+
+        $response = $this->post(route('purchases.storeReceive', $purchase->id), [
+            'received' => [$detail->id => 1],
+            'location_id' => $this->location->id,
+            'external_delivery_number' => 'SJ-CANCEL-001',
+        ]);
+
+        $response->assertSessionHasNoErrors();
+        $response->assertRedirect(route('purchases.receiving.index'));
+
+        $notes = ReceivedNote::where('po_id', $purchase->id)
+            ->where('external_delivery_number', 'SJ-CANCEL-001')
+            ->orderBy('id')
+            ->get();
+
+        $this->assertCount(2, $notes);
+        $this->assertSame($cancelledNote->id, $notes[0]->id);
+        $this->assertSame(ReceivedNote::STATUS_CANCELLED, $notes[0]->status);
+        $this->assertSame('SJ-CANCEL-001', $notes[0]->external_delivery_number);
+        $this->assertSame('Wrong warehouse', $notes[0]->cancellation_reason);
+
+        $this->assertNotSame($cancelledNote->id, $notes[1]->id);
+        $this->assertSame(ReceivedNote::STATUS_PENDING, $notes[1]->status);
+        $this->assertSame('SJ-CANCEL-001', $notes[1]->external_delivery_number);
+
+        $pendingDetail = ReceivedNoteDetail::where('received_note_id', $notes[1]->id)->firstOrFail();
+        $this->assertSame($product->id, $pendingDetail->product_id);
+        $this->assertSame($detail->product_name, $pendingDetail->product_name);
+    }
+
+    /** @test */
+    public function it_rejects_reusing_external_delivery_number_held_by_non_cancelled_receipts()
+    {
+        $statuses = [
+            ReceivedNote::STATUS_PENDING,
+            ReceivedNote::STATUS_APPROVED,
+            ReceivedNote::STATUS_REJECTED,
+        ];
+
+        foreach ($statuses as $index => $status) {
+            $product = $this->createProduct();
+            list($purchase, $detail) = $this->createPurchase($product, 2);
+            $deliveryNumber = 'SJ-BLOCK-' . $index;
+
+            ReceivedNote::create([
+                'po_id' => $purchase->id,
+                'location_id' => $this->location->id,
+                'received_by' => $this->user->id,
+                'date' => now()->format('Y-m-d'),
+                'status' => $status,
+                'external_delivery_number' => $deliveryNumber,
+            ]);
+
+            $response = $this->post(route('purchases.storeReceive', $purchase->id), [
+                'received' => [$detail->id => 1],
+                'location_id' => $this->location->id,
+                'external_delivery_number' => $deliveryNumber,
+            ]);
+
+            $response->assertSessionHasErrors([
+                'external_delivery_number' => 'Nomor pengiriman eksternal sudah digunakan untuk pembelian ini.',
+            ]);
+
+            $this->assertSame(
+                1,
+                ReceivedNote::where('po_id', $purchase->id)
+                    ->where('external_delivery_number', $deliveryNumber)
+                    ->count(),
+                "Expected no new receipt for blocking status {$status}"
+            );
+        }
+    }
+
+    /** @test */
+    public function it_detects_concurrent_duplicate_delivery_number_unique_constraint_violation()
+    {
+        $product = $this->createProduct();
+        list($purchase) = $this->createPurchase($product, 2);
+
+        ReceivedNote::create([
+            'po_id' => $purchase->id,
+            'location_id' => $this->location->id,
+            'date' => now()->format('Y-m-d'),
+            'status' => ReceivedNote::STATUS_PENDING,
+            'external_delivery_number' => 'SJ-RACE-001',
+        ]);
+
+        $controller = app(\Modules\Purchase\Http\Controllers\PurchaseController::class);
+
+        $caught = null;
+        try {
+            ReceivedNote::create([
+                'po_id' => $purchase->id,
+                'location_id' => $this->location->id,
+                'date' => now()->format('Y-m-d'),
+                'status' => ReceivedNote::STATUS_PENDING,
+                'external_delivery_number' => 'SJ-RACE-001',
+            ]);
+        } catch (\Illuminate\Database\QueryException $e) {
+            $caught = $e;
+        }
+
+        $this->assertNotNull($caught, 'Expected DB partial unique index to reject duplicate non-cancelled delivery number.');
+        $method = new \ReflectionMethod($controller, 'isDuplicateExternalDeliveryNumberException');
+        $method->setAccessible(true);
+        $this->assertTrue($method->invoke($controller, $caught));
+        $this->assertSame(1, ReceivedNote::where('po_id', $purchase->id)->where('external_delivery_number', 'SJ-RACE-001')->count());
     }
 }

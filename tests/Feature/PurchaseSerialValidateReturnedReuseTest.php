@@ -173,7 +173,7 @@ class PurchaseSerialValidateReturnedReuseTest extends TestCase
         $response->assertStatus(200)
             ->assertJson([
                 'valid' => false,
-                'message' => 'Serial number sudah ada untuk produk ini.',
+                'message' => 'Serial number sudah ada untuk produk ini (Status: ACTIVE).',
             ]);
     }
 
@@ -279,5 +279,50 @@ class PurchaseSerialValidateReturnedReuseTest extends TestCase
             ->assertJson([
                 'valid' => true,
             ]);
+    }
+
+    /** @test */
+    public function it_allows_receiving_cancelled_serial_reuse_with_cancelled_info_message()
+    {
+        $product = $this->createProduct();
+        $this->createSerial($product, 'SN-RECV-CANCEL-001', ProductSerialNumber::STATUS_RECEIVING_CANCELLED, false);
+
+        $response = $this->postJson(route('serial-numbers.validate'), [
+            'product_id' => $product->id,
+            'serial_number' => 'SN-RECV-CANCEL-001',
+        ]);
+
+        $response->assertStatus(200)
+            ->assertJson([
+                'valid' => true,
+                'serial_number' => 'SN-RECV-CANCEL-001',
+                'info_message' => 'Serial number ini berasal dari penerimaan yang dibatalkan dan akan digunakan kembali.',
+            ]);
+    }
+
+    /** @test */
+    public function it_blocks_broken_or_return_in_process_receiving_cancelled_serial()
+    {
+        $product = $this->createProduct();
+        $broken = $this->createSerial($product, 'SN-RECV-CANCEL-BROKEN', ProductSerialNumber::STATUS_RECEIVING_CANCELLED, false);
+        $broken->update(['is_broken' => true]);
+
+        $this->createSerial($product, 'SN-RECV-CANCEL-RET', ProductSerialNumber::STATUS_RECEIVING_CANCELLED, true);
+
+        $this->postJson(route('serial-numbers.validate'), [
+            'product_id' => $product->id,
+            'serial_number' => 'SN-RECV-CANCEL-BROKEN',
+        ])->assertStatus(200)->assertJson([
+            'valid' => false,
+            'message' => 'Serial number rusak (broken).',
+        ]);
+
+        $this->postJson(route('serial-numbers.validate'), [
+            'product_id' => $product->id,
+            'serial_number' => 'SN-RECV-CANCEL-RET',
+        ])->assertStatus(200)->assertJson([
+            'valid' => false,
+            'message' => 'Serial number sedang dalam proses retur.',
+        ]);
     }
 }

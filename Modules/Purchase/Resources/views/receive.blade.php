@@ -245,28 +245,88 @@
                 const detailId = wrapper.dataset.detailId;
                 updateDerivedQuantity(detailId);
             });
+
+            if (window.Livewire && typeof window.Livewire.on === 'function') {
+                window.Livewire.on('locationDropdownSelected', (payload) => {
+                    const name = payload?.name ?? (Array.isArray(payload) ? payload[0]?.name : null);
+                    if (name && name !== 'location_id') {
+                        return;
+                    }
+                    const list = document.getElementById('validation-errors-list');
+                    const summary = document.getElementById('validation-summary');
+                    if (list && summary) {
+                        Array.from(list.querySelectorAll('li')).forEach((li) => {
+                            if (li.textContent.trim() === 'Lokasi wajib dipilih.') {
+                                li.remove();
+                            }
+                        });
+                        if (list.children.length === 0) {
+                            summary.classList.add('d-none');
+                        }
+                    }
+                });
+            }
         });
 
         function validateForm(btn) {
+            const form = btn.form;
+            const errors = [];
+            let firstInvalidTarget = null;
+
+            const locationInput = form.querySelector('input[type="hidden"][name="location_id"]');
+            const locationValue = locationInput ? locationInput.value.trim() : '';
+            const locationRoot = locationInput ? locationInput.closest('[wire\\:id]') : null;
+            const locationButton = locationRoot ? locationRoot.querySelector('[data-location-dropdown-trigger]') : null;
+
+            if (!locationValue) {
+                errors.push('Lokasi wajib dipilih.');
+                if (locationButton) {
+                    locationButton.classList.add('is-invalid');
+                    firstInvalidTarget = locationButton;
+                }
+                if (locationRoot && window.Livewire && typeof window.Livewire.find === 'function') {
+                    const wireId = locationRoot.getAttribute('wire:id');
+                    const component = wireId ? window.Livewire.find(wireId) : null;
+                    if (component) {
+                        component.call('setClientError', 'Lokasi wajib dipilih.');
+                    }
+                }
+            }
+
             // parseFloat, not parseInt: a fractional receipt such as 0.5 would
             // otherwise truncate to 0 and be reported as an empty submission.
             let totalReceived = 0;
-            document.querySelectorAll('input[name^="received["]').forEach(input => {
+            form.querySelectorAll('input[name^="received["]').forEach(input => {
                 totalReceived += parseFloat(input.value) || 0;
             });
 
             if (totalReceived <= 0) {
+                errors.push('Minimal satu produk harus memiliki jumlah diterima lebih dari 0.');
+            }
+
+            if (errors.length > 0) {
                 const summary = document.getElementById('validation-summary');
                 const list = document.getElementById('validation-errors-list');
-                list.innerHTML = '<li>Minimal satu produk harus memiliki jumlah diterima lebih dari 0.</li>';
+                list.innerHTML = '';
+                errors.forEach(message => {
+                    const li = document.createElement('li');
+                    li.textContent = message;
+                    list.appendChild(li);
+                });
                 summary.classList.remove('d-none');
-                summary.scrollIntoView({ behavior: 'smooth' });
+
+                if (firstInvalidTarget) {
+                    firstInvalidTarget.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                    firstInvalidTarget.focus();
+                } else {
+                    summary.scrollIntoView({ behavior: 'smooth' });
+                }
                 return;
             }
 
             btn.disabled = true;
             btn.innerHTML = '<span class="spinner-border spinner-border-sm" role="status" aria-hidden="true"></span> Memproses...';
-            btn.form.submit();
+            form.submit();
         }
 
         function handleSerialKeydown(event, detailId, productId) {

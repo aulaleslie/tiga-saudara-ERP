@@ -83,7 +83,8 @@ class PurchaseController extends Controller
         $receivings = ReceivedNote::with([
             'purchase',
             'location',
-            'receivedNoteDetails.purchaseDetail',
+            'receivedNoteDetails.product',
+            'receivedNoteDetails.purchaseDetail.product',
             'receivedNoteDetails.productSerialNumbers',
             'receivedNoteDetails.uomNormalizationLines.batch.oldBaseUnit',
             'receivedNoteDetails.uomNormalizationLines.batch.newBaseUnit',
@@ -354,7 +355,8 @@ class PurchaseController extends Controller
                 'purchase',
                 'location',
                 'cancelledBy',
-                'receivedNoteDetails.purchaseDetail',
+                'receivedNoteDetails.product',
+                'receivedNoteDetails.purchaseDetail.product',
                 'receivedNoteDetails.productSerialNumbers',
                 'receivedNoteDetails.uomNormalizationLines.batch.oldBaseUnit',
                 'receivedNoteDetails.uomNormalizationLines.batch.newBaseUnit',
@@ -858,6 +860,7 @@ class PurchaseController extends Controller
                     if (!empty($value)) {
                         $exists = ReceivedNote::where('po_id', $purchase->id)
                             ->where('external_delivery_number', $value)
+                            ->where('status', '!=', ReceivedNote::STATUS_CANCELLED)
                             ->exists();
                         if ($exists) {
                             $fail('Nomor pengiriman eksternal sudah digunakan untuk pembelian ini.');
@@ -1011,6 +1014,8 @@ class PurchaseController extends Controller
                         'received_note_id' => $receivedNote->id,
                         'quantity_received' => $canonicalBd->toFloat(),
                         'po_detail_id' => $detail->id,
+                        'product_id' => $detail->product_id,
+                        'product_name' => $detail->product_name ?? $detail->product?->product_name,
                         'pending_serial_numbers' => $pendingSerials,
                         'note' => $data['notes'][$detail->id] ?? null,
                     ]);
@@ -1033,10 +1038,33 @@ class PurchaseController extends Controller
 
             toast('Penerimaan berhasil disimpan dan menunggu persetujuan.', 'success');
             return redirect()->route('purchases.receiving.index')->with('message', 'Penerimaan berhasil disimpan. Menunggu persetujuan.');
+        } catch (\Illuminate\Database\QueryException $e) {
+            if ($this->isDuplicateExternalDeliveryNumberException($e)) {
+                return redirect()->back()->withErrors([
+                    'external_delivery_number' => 'Nomor pengiriman eksternal sudah digunakan untuk pembelian ini.',
+                ])->withInput();
+            }
+
+            toast($e->getMessage(), 'error');
+            return redirect()->back()->withInput();
         } catch (\Exception $e) {
             toast($e->getMessage(), 'error');
             return redirect()->back()->withInput();
         }
+    }
+
+    private function isDuplicateExternalDeliveryNumberException(\Illuminate\Database\QueryException $e): bool
+    {
+        $sqlState = (string) ($e->errorInfo[0] ?? $e->getCode());
+        $message = $e->getMessage();
+
+        if ($sqlState !== '23000' && $sqlState !== '23505') {
+            return false;
+        }
+
+        return str_contains($message, 'received_notes_po_external_active_unique')
+            || str_contains($message, 'received_notes_po_external_unique')
+            || (str_contains($message, 'received_notes.po_id') && str_contains($message, 'received_notes.external_delivery_number'));
     }
 
     private function updateAveragePurchasePrice(Product $product, $newPrice, $receivedQuantity)
@@ -1071,7 +1099,8 @@ class PurchaseController extends Controller
             ->with([
                 'purchase',
                 'location',
-                'receivedNoteDetails.purchaseDetail',
+                'receivedNoteDetails.product',
+                'receivedNoteDetails.purchaseDetail.product',
                 'receivedNoteDetails.productSerialNumbers',
                 'receivedNoteDetails.uomNormalizationLines.batch.oldBaseUnit',
                 'receivedNoteDetails.uomNormalizationLines.batch.newBaseUnit',
@@ -1277,6 +1306,7 @@ class PurchaseController extends Controller
                         ->keyBy('product_id');
 
                     // Revalidate serials if any before mutation
+                    $serialValidationService = app(\Modules\Product\Services\ReceivingSerialNumberValidationService::class);
                     foreach ($receivedNoteDetails as $detail) {
                         $purchaseDetail = $purchaseDetails->get($detail->po_detail_id);
                         $receivedQuantity = (float) $detail->quantity_received;
@@ -1288,8 +1318,11 @@ class PurchaseController extends Controller
                                     ->lockForUpdate()
                                     ->first();
 
-                                if ($existingSerial && !in_array($existingSerial->status, [ProductSerialNumber::STATUS_RETURNED, ProductSerialNumber::STATUS_SOLD], true)) {
-                                    throw new ReceivingApprovalConflict('serial_conflict', "Serial number {$serialNumber} sudah ada dan statusnya bukan RETURNED atau SOLD.");
+                                if ($existingSerial) {
+                                    $serialCheck = $serialValidationService->validateExistingSerial($existingSerial, (string) $serialNumber);
+                                    if (! $serialCheck['valid']) {
+                                        throw new ReceivingApprovalConflict('serial_conflict', "Serial number {$serialNumber}: {$serialCheck['message']}");
+                                    }
                                 }
                             }
                         }
@@ -1351,6 +1384,7 @@ class PurchaseController extends Controller
                                 max(0, (float) $previous_quantity - (float) ($product->broken_quantity ?? 0)),
                                 $stockNotifications->thresholdQuantityForProduct($product)
                             );
+                            $productStock->setRelation('product', $product);
                             $stockNotifications->checkLocationStock(
                                 $productStock,
                                 max(0, (float) $previous_quantity_at_location - (float) ($productStock->broken_quantity ?? 0)),
@@ -1439,7 +1473,8 @@ class PurchaseController extends Controller
                                         ->first();
 
                                     if ($existingSerial) {
-                                        if (in_array($existingSerial->status, [ProductSerialNumber::STATUS_RETURNED, ProductSerialNumber::STATUS_SOLD], true)) {
+                                        $serialCheck = $serialValidationService->validateExistingSerial($existingSerial, (string) $serialNumber);
+                                        if ($serialCheck['valid']) {
                                             // Reactivate existing serial
                                             $existingSerial->update([
                                                 'status' => ProductSerialNumber::STATUS_ACTIVE,
@@ -1453,7 +1488,7 @@ class PurchaseController extends Controller
                                         } else {
                                             throw new ReceivingApprovalConflict(
                                                 'serial_conflict',
-                                                "Serial number {$serialNumber} sudah ada dan statusnya bukan RETURNED atau SOLD."
+                                                "Serial number {$serialNumber}: {$serialCheck['message']}"
                                             );
                                         }
                                     } else {

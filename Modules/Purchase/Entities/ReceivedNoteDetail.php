@@ -98,11 +98,17 @@ class ReceivedNoteDetail extends BaseModel
             return $this->product_name;
         }
 
-        if ($this->relationLoaded('purchaseDetail') && $this->purchaseDetail?->display_product_name) {
-            return $this->purchaseDetail->display_product_name;
+        if ($this->relationLoaded('purchaseDetail') && $this->purchaseDetail) {
+            if ($this->purchaseDetail->relationLoaded('product') && $this->purchaseDetail->product?->product_name) {
+                return $this->purchaseDetail->product->product_name;
+            }
+
+            if (filled($this->purchaseDetail->product_name)) {
+                return $this->purchaseDetail->product_name;
+            }
         }
 
-        return $this->product?->product_name ?? $this->purchaseDetail?->product?->product_name;
+        return null;
     }
 
     /**
@@ -118,7 +124,17 @@ class ReceivedNoteDetail extends BaseModel
             return $this->product_code;
         }
 
-        return $this->product?->product_code ?? $this->purchaseDetail?->product_code ?? $this->purchaseDetail?->product?->product_code;
+        if ($this->relationLoaded('purchaseDetail') && $this->purchaseDetail) {
+            if ($this->purchaseDetail->relationLoaded('product') && $this->purchaseDetail->product?->product_code) {
+                return $this->purchaseDetail->product->product_code;
+            }
+
+            if (filled($this->purchaseDetail->product_code)) {
+                return $this->purchaseDetail->product_code;
+            }
+        }
+
+        return null;
     }
 
     /**

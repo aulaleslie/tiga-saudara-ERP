@@ -116,7 +116,7 @@ class PurchaseStoreReceiveSerialPolicyTest extends TestCase
         $purchase = Purchase::create([
             'date' => now()->format('Y-m-d'),
             'due_date' => now()->format('Y-m-d'),
-            'reference' => 'PO-001',
+            'reference' => 'PO-' . uniqid(),
             'supplier_id' => $this->supplier->id,
             'tax_percentage' => 0,
             'tax_amount' => 0,
@@ -341,5 +341,61 @@ class PurchaseStoreReceiveSerialPolicyTest extends TestCase
         ]);
 
         $response->assertSessionHasNoErrors();
+    }
+
+    /** @test */
+    public function it_allows_receiving_cancelled_serial_and_rejects_when_broken_or_in_return_process()
+    {
+        $product = $this->createProduct();
+
+        ProductSerialNumber::create([
+            'product_id' => $product->id,
+            'serial_number' => 'SN-RECV-CANCELLED',
+            'status' => ProductSerialNumber::STATUS_RECEIVING_CANCELLED,
+            'location_id' => $this->location->id,
+            'is_broken' => false,
+            'is_in_return_process' => false,
+        ]);
+
+        ProductSerialNumber::create([
+            'product_id' => $product->id,
+            'serial_number' => 'SN-RECV-CANCELLED-BROKEN',
+            'status' => ProductSerialNumber::STATUS_RECEIVING_CANCELLED,
+            'location_id' => $this->location->id,
+            'is_broken' => true,
+            'is_in_return_process' => false,
+        ]);
+
+        ProductSerialNumber::create([
+            'product_id' => $product->id,
+            'serial_number' => 'SN-RECV-CANCELLED-RETPROC',
+            'status' => ProductSerialNumber::STATUS_RECEIVING_CANCELLED,
+            'location_id' => $this->location->id,
+            'is_broken' => false,
+            'is_in_return_process' => true,
+        ]);
+
+        list($purchase, $detail) = $this->createPurchase($product, 1);
+
+        $okResponse = $this->post(route('purchases.storeReceive', $purchase->id), [
+            'received' => [$detail->id => 1],
+            'serial_numbers' => [$detail->id => ['SN-RECV-CANCELLED']],
+            'location_id' => $this->location->id,
+        ]);
+        $okResponse->assertSessionHasNoErrors();
+
+        $brokenResponse = $this->post(route('purchases.storeReceive', $purchase->id), [
+            'received' => [$detail->id => 1],
+            'serial_numbers' => [$detail->id => ['SN-RECV-CANCELLED-BROKEN']],
+            'location_id' => $this->location->id,
+        ]);
+        $brokenResponse->assertSessionHasErrors('serial_numbers');
+
+        $retProcResponse = $this->post(route('purchases.storeReceive', $purchase->id), [
+            'received' => [$detail->id => 1],
+            'serial_numbers' => [$detail->id => ['SN-RECV-CANCELLED-RETPROC']],
+            'location_id' => $this->location->id,
+        ]);
+        $retProcResponse->assertSessionHasErrors('serial_numbers');
     }
 }

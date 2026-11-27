@@ -18,6 +18,8 @@ class LocationSearchDropdown extends Component
     public bool $allowCreate = false;
     #[Reactive]
     public ?string $error = null;
+    public ?string $localError = null;
+    public bool $serverErrorDismissed = false;
     public int $zIndex = 1050;
     public ?int $selectedSettingId = null;
     public ?string $consignmentFilter = null; // null | 'consignment' | 'standard'
@@ -131,8 +133,28 @@ class LocationSearchDropdown extends Component
         $this->selectedLabel = $this->resolveLabel($id);
         $this->open = false;
         $this->search = '';
+        $this->localError = null;
+        $this->serverErrorDismissed = true;
 
         $this->dispatchSelection();
+    }
+
+    public function setClientError(?string $message): void
+    {
+        $this->localError = $message !== null && trim($message) !== '' ? trim($message) : null;
+    }
+
+    public function getDisplayErrorProperty(): ?string
+    {
+        if ($this->localError !== null && $this->localError !== '') {
+            return $this->localError;
+        }
+
+        if ($this->serverErrorDismissed) {
+            return null;
+        }
+
+        return $this->error;
     }
 
     public function updatedSelected($value): void

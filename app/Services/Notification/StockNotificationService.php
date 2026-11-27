@@ -4,6 +4,7 @@ namespace App\Services\Notification;
 
 use Modules\Product\Entities\Product;
 use Modules\Product\Entities\ProductStock;
+use Modules\Setting\Entities\Location;
 
 class StockNotificationService
 {
@@ -39,7 +40,7 @@ class StockNotificationService
 
     public function checkLocationStock(ProductStock $stock, float $previousQuantity, float $currentQuantity): void
     {
-        $product = $stock->product;
+        $product = $this->productFor($stock);
         if (!$product) {
             return;
         }
@@ -91,11 +92,15 @@ class StockNotificationService
 
     public function createLocationStockNotifications(ProductStock $stock, ?float $currentQuantity = null): void
     {
-        $product = $stock->product;
+        $product = $this->productFor($stock);
+        if (!$product) {
+            return;
+        }
+
         $recipients = $this->permissionResolver->getLowStockRecipients($product->setting_id);
         $displayQuantity = $currentQuantity ?? $this->thresholdQuantityForLocation($stock);
 
-        $locationName = $stock->location->location_name ?? 'Lokasi';
+        $locationName = $this->locationNameFor($stock);
 
         foreach ($recipients as $user) {
             $this->notificationService->write([
@@ -121,12 +126,47 @@ class StockNotificationService
 
     public function resolveLocationStockNotifications(ProductStock $stock): void
     {
+        $product = $this->productFor($stock);
+        if (!$product) {
+            return;
+        }
+
         $this->notificationService->resolveBySource(
             'stock',
             ProductStock::class,
             $stock->id,
-            $stock->product->setting_id,
+            $product->setting_id,
             $stock->location_id
         );
+    }
+
+    private function productFor(ProductStock $stock): ?Product
+    {
+        if ($stock->relationLoaded('product')) {
+            return $stock->getRelation('product');
+        }
+
+        if (!$stock->product_id) {
+            return null;
+        }
+
+        $product = Product::find($stock->product_id);
+        $stock->setRelation('product', $product);
+
+        return $product;
+    }
+
+    private function locationNameFor(ProductStock $stock): string
+    {
+        if ($stock->relationLoaded('location')) {
+            $location = $stock->getRelation('location');
+        } elseif ($stock->location_id) {
+            $location = Location::find($stock->location_id);
+            $stock->setRelation('location', $location);
+        } else {
+            $location = null;
+        }
+
+        return $location?->location_name ?? $location?->name ?? 'Lokasi';
     }
 }

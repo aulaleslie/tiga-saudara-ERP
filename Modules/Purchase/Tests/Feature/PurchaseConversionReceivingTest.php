@@ -652,4 +652,167 @@ class PurchaseConversionReceivingTest extends TestCase
         $this->expectException(\InvalidArgumentException::class);
         $service->toCanonical($detail, '0.0001', 'base');
     }
+
+    // ------------------------------------------- cancel and re-receive recovery
+
+    public function test_receive_approve_cancel_and_receive_again_non_serialized_one_roll_hundred_meters(): void
+    {
+        Permission::findOrCreate('purchases.receive.cancel', 'web');
+        $this->user->givePermissionTo('purchases.receive.cancel');
+
+        [$purchase, $detail, $product] = $this->makeConversionPurchase(orderedEntered: 1, factor: 100, serialRequired: false);
+
+        $this->assertEquals(0.0, (float) $product->fresh()->product_quantity);
+        $this->assertSame(Purchase::STATUS_APPROVED, $purchase->fresh()->status);
+
+        // 1. Receive 1 roll (= 100 meters)
+        $this->post(route('purchases.storeReceive', $purchase->id), [
+            'location_id' => $this->location->id,
+            'external_delivery_number' => 'SJ-ROLL-100',
+            'received' => [$detail->id => 1],
+            'received_unit' => [$detail->id => 'ordered'],
+        ])->assertSessionHasNoErrors()->assertRedirect(route('purchases.receiving.index'));
+
+        $firstNote = ReceivedNote::where('po_id', $purchase->id)->firstOrFail();
+
+        // 2. Approve -> stock 100, Purchase RECEIVED
+        $this->post(route('receivings.approve', $firstNote->id))->assertRedirect();
+        $this->assertEquals(100.0, (float) $product->fresh()->product_quantity);
+        $this->assertEquals(100.0, (float) ProductStock::where('product_id', $product->id)->where('location_id', $this->location->id)->value('quantity'));
+        $this->assertSame(Purchase::STATUS_RECEIVED, $purchase->fresh()->status);
+
+        // 3. Cancel -> stock 0, Purchase APPROVED
+        app(\Modules\Purchase\Services\PurchaseReceivalCancellationService::class)
+            ->cancel($purchase->fresh(), 'Wrong warehouse', $this->user, $this->setting->id);
+
+        $this->assertEquals(0.0, (float) $product->fresh()->product_quantity);
+        $this->assertEquals(0.0, (float) ProductStock::where('product_id', $product->id)->where('location_id', $this->location->id)->value('quantity'));
+        $this->assertSame(Purchase::STATUS_APPROVED, $purchase->fresh()->status);
+        $this->assertSame(ReceivedNote::STATUS_CANCELLED, $firstNote->fresh()->status);
+
+        // 4. Receive again with original delivery number without editing Purchase lines
+        $this->post(route('purchases.storeReceive', $purchase->id), [
+            'location_id' => $this->location->id,
+            'external_delivery_number' => 'SJ-ROLL-100',
+            'received' => [$detail->id => 1],
+            'received_unit' => [$detail->id => 'ordered'],
+        ])->assertSessionHasNoErrors()->assertRedirect(route('purchases.receiving.index'));
+
+        $secondNote = ReceivedNote::where('po_id', $purchase->id)->where('id', '!=', $firstNote->id)->firstOrFail();
+
+        // 5. Approve -> stock 100, Purchase RECEIVED, cancelled receipt preserved
+        $this->post(route('receivings.approve', $secondNote->id))->assertRedirect();
+
+        $this->assertEquals(100.0, (float) $product->fresh()->product_quantity);
+        $this->assertEquals(100.0, (float) ProductStock::where('product_id', $product->id)->where('location_id', $this->location->id)->value('quantity'));
+        $this->assertSame(Purchase::STATUS_RECEIVED, $purchase->fresh()->status);
+        $this->assertSame(ReceivedNote::STATUS_CANCELLED, $firstNote->fresh()->status);
+        $this->assertSame('SJ-ROLL-100', $firstNote->fresh()->external_delivery_number);
+        $this->assertSame(ReceivedNote::STATUS_APPROVED, $secondNote->fresh()->status);
+
+        $qtyService = app(PurchaseReceivingQuantityService::class);
+        $this->assertEquals(100.0, $qtyService->approvedReceivedCanonical($detail->fresh())->toFloat());
+        $this->assertEquals(0.0, $qtyService->remainingCanonical($detail->fresh())->toFloat());
+    }
+
+    public function test_receive_approve_cancel_and_receive_again_serial_only_reusing_delivery_number_and_serials(): void
+    {
+        Permission::findOrCreate('purchases.receive.cancel', 'web');
+        $this->user->givePermissionTo('purchases.receive.cancel');
+
+        [$purchase, $detail, $product] = $this->makeConversionPurchase(orderedEntered: 2, factor: 1, serialRequired: true);
+        $serials = ['SN-ONLY-001', 'SN-ONLY-002'];
+
+        $this->post(route('purchases.storeReceive', $purchase->id), [
+            'location_id' => $this->location->id,
+            'external_delivery_number' => 'SJ-SER-ONLY',
+            'received' => [$detail->id => 2],
+            'received_unit' => [$detail->id => 'ordered'],
+            'serial_numbers' => [$detail->id => $serials],
+        ])->assertSessionHasNoErrors()->assertRedirect(route('purchases.receiving.index'));
+
+        $firstNote = ReceivedNote::where('po_id', $purchase->id)->firstOrFail();
+        $this->post(route('receivings.approve', $firstNote->id))->assertRedirect();
+        $this->assertEquals(2.0, (float) $product->fresh()->product_quantity);
+        $this->assertSame(Purchase::STATUS_RECEIVED, $purchase->fresh()->status);
+
+        app(\Modules\Purchase\Services\PurchaseReceivalCancellationService::class)
+            ->cancel($purchase->fresh(), 'Re-receive test', $this->user, $this->setting->id);
+
+        $this->assertEquals(0.0, (float) $product->fresh()->product_quantity);
+        $this->assertSame(Purchase::STATUS_APPROVED, $purchase->fresh()->status);
+        $this->assertSame(2, \Modules\Product\Entities\ProductSerialNumber::where('product_id', $product->id)->where('status', \Modules\Product\Entities\ProductSerialNumber::STATUS_RECEIVING_CANCELLED)->count());
+
+        $this->post(route('purchases.storeReceive', $purchase->id), [
+            'location_id' => $this->location->id,
+            'external_delivery_number' => 'SJ-SER-ONLY',
+            'received' => [$detail->id => 2],
+            'received_unit' => [$detail->id => 'ordered'],
+            'serial_numbers' => [$detail->id => $serials],
+        ])->assertSessionHasNoErrors()->assertRedirect(route('purchases.receiving.index'));
+
+        $secondNote = ReceivedNote::where('po_id', $purchase->id)->where('id', '!=', $firstNote->id)->firstOrFail();
+        $this->post(route('receivings.approve', $secondNote->id))->assertRedirect();
+
+        $this->assertEquals(2.0, (float) $product->fresh()->product_quantity);
+        $this->assertSame(Purchase::STATUS_RECEIVED, $purchase->fresh()->status);
+        $this->assertSame(2, \Modules\Product\Entities\ProductSerialNumber::where('product_id', $product->id)->count());
+        $this->assertSame(2, \Modules\Product\Entities\ProductSerialNumber::where('product_id', $product->id)->where('status', \Modules\Product\Entities\ProductSerialNumber::STATUS_ACTIVE)->count());
+        $this->assertSame(2, \Modules\Product\Entities\SerialNumberHistory::where('event_type', \Modules\Product\Entities\SerialNumberHistory::EVENT_PURCHASE_RECEIVING_CANCELLED)->count());
+    }
+
+    public function test_receive_approve_cancel_and_receive_again_serialized_conversion_one_roll_hundred_serials(): void
+    {
+        Permission::findOrCreate('purchases.receive.cancel', 'web');
+        $this->user->givePermissionTo('purchases.receive.cancel');
+
+        [$purchase, $detail, $product] = $this->makeConversionPurchase(orderedEntered: 1, factor: 100, serialRequired: true);
+        $serials = array_map(fn ($i) => sprintf('SN-ROLL-%03d', $i), range(1, 100));
+
+        // 1. Receive 1 roll (= 100 meters, 100 distinct serials)
+        $this->post(route('purchases.storeReceive', $purchase->id), [
+            'location_id' => $this->location->id,
+            'external_delivery_number' => 'SJ-ROLL-SER-100',
+            'received' => [$detail->id => 1],
+            'received_unit' => [$detail->id => 'ordered'],
+            'serial_numbers' => [$detail->id => $serials],
+        ])->assertSessionHasNoErrors()->assertRedirect(route('purchases.receiving.index'));
+
+        $firstNote = ReceivedNote::where('po_id', $purchase->id)->firstOrFail();
+
+        // 2. Approve -> stock 100, 100 ACTIVE serials
+        $this->post(route('receivings.approve', $firstNote->id))->assertRedirect();
+        $this->assertEquals(100.0, (float) $product->fresh()->product_quantity);
+        $this->assertSame(Purchase::STATUS_RECEIVED, $purchase->fresh()->status);
+        $this->assertSame(100, \Modules\Product\Entities\ProductSerialNumber::where('product_id', $product->id)->whereRaw('UPPER(status) = ?', [\Modules\Product\Entities\ProductSerialNumber::STATUS_ACTIVE])->count());
+
+        // 3. Cancel -> stock 0, 100 RECEIVING_CANCELLED serials
+        app(\Modules\Purchase\Services\PurchaseReceivalCancellationService::class)
+            ->cancel($purchase->fresh(), 'Re-receive 100 serials', $this->user, $this->setting->id);
+
+        $this->assertEquals(0.0, (float) $product->fresh()->product_quantity);
+        $this->assertSame(Purchase::STATUS_APPROVED, $purchase->fresh()->status);
+        $this->assertSame(100, \Modules\Product\Entities\ProductSerialNumber::where('product_id', $product->id)->where('status', \Modules\Product\Entities\ProductSerialNumber::STATUS_RECEIVING_CANCELLED)->count());
+
+        // 4. Receive again with original delivery number and original 100 serials
+        $this->post(route('purchases.storeReceive', $purchase->id), [
+            'location_id' => $this->location->id,
+            'external_delivery_number' => 'SJ-ROLL-SER-100',
+            'received' => [$detail->id => 1],
+            'received_unit' => [$detail->id => 'ordered'],
+            'serial_numbers' => [$detail->id => $serials],
+        ])->assertSessionHasNoErrors()->assertRedirect(route('purchases.receiving.index'));
+
+        $secondNote = ReceivedNote::where('po_id', $purchase->id)->where('id', '!=', $firstNote->id)->firstOrFail();
+
+        // 5. Approve -> stock 100, 100 ACTIVE serials, no duplicates, cancelled history preserved
+        $this->post(route('receivings.approve', $secondNote->id))->assertRedirect();
+
+        $this->assertEquals(100.0, (float) $product->fresh()->product_quantity);
+        $this->assertSame(Purchase::STATUS_RECEIVED, $purchase->fresh()->status);
+        $this->assertSame(100, \Modules\Product\Entities\ProductSerialNumber::where('product_id', $product->id)->count());
+        $this->assertSame(100, \Modules\Product\Entities\ProductSerialNumber::where('product_id', $product->id)->where('status', \Modules\Product\Entities\ProductSerialNumber::STATUS_ACTIVE)->count());
+        $this->assertSame(100, \Modules\Product\Entities\SerialNumberHistory::where('event_type', \Modules\Product\Entities\SerialNumberHistory::EVENT_PURCHASE_RECEIVING_CANCELLED)->count());
+        $this->assertSame(ReceivedNote::STATUS_CANCELLED, $firstNote->fresh()->status);
+    }
 }
