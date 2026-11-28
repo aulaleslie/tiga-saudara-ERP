@@ -44,6 +44,7 @@ class ProductServiceProvider extends ServiceProvider
             \Modules\Product\Console\ConvertProductUomCommand::class,
             \Modules\Product\Console\ReconcileProductTaxonomyCommand::class,
             \Modules\Product\Console\FinalizeProductTaxonomyCommand::class,
+            \Modules\Product\Console\RepairStaleDispatchLinksCommand::class,
         ]);
     }
 

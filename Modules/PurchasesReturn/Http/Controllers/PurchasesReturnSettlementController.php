@@ -361,22 +361,8 @@ class PurchasesReturnSettlementController extends Controller
                             $replacementRecord = ProductSerialNumber::where('product_id', $productId)
                                 ->where('serial_number', $replacementSerialNumber)
                                 ->where('id', '!=', $serial->id)
+                                ->lockForUpdate()
                                 ->first();
-
-                            if ($replacementRecord) {
-                                $status = strtoupper((string) $replacementRecord->status);
-                                if ($status === ProductSerialNumber::STATUS_ACTIVE) {
-                                    throw new \Exception("Serial number {$replacementSerialNumber} sudah aktif.");
-                                }
-
-                                if ((bool) $replacementRecord->is_in_return_process) {
-                                    throw new \Exception("Serial number {$replacementSerialNumber} sedang dalam proses retur.");
-                                }
-
-                                if (! in_array($status, [ProductSerialNumber::STATUS_RETURNED, ProductSerialNumber::STATUS_BROKEN, ProductSerialNumber::STATUS_SOLD], true)) {
-                                    throw new \Exception("Serial number {$replacementSerialNumber} hanya bisa digunakan jika status RETURNED, BROKEN, atau SOLD.");
-                                }
-                            }
 
                             // Mark old serial as returned
                             $serial->update([
@@ -385,7 +371,7 @@ class PurchasesReturnSettlementController extends Controller
                                 'purchase_return_id' => $itemSettlement->purchase_return_id,
                             ]);
 
-                            // Create new record for the replacement (or reactivate if it exists as returned/broken)
+                            // Create new record for the replacement (or reactivate if it exists as returned/broken/sold)
                             if ($replacementRecord) {
                                 $replacementReceivedNoteDetail = $this->resolveReceivedNoteDetailForSerialInPurchaseContext($replacementRecord, $originPurchaseId);
                                 $replacementReceivedNoteDetailId = $replacementReceivedNoteDetail?->id;
@@ -405,14 +391,22 @@ class PurchasesReturnSettlementController extends Controller
                                     $finalReceivedNoteDetailId = $sourceReceivedNoteDetailId;
                                 }
 
-                                $replacementRecord->update([
-                                    'location_id' => $targetLocationId,
-                                    'status' => ProductSerialNumber::STATUS_ACTIVE,
-                                    'is_broken' => false,
-                                    'is_in_return_process' => false,
-                                    'purchase_return_id' => null,
-                                    'received_note_detail_id' => $finalReceivedNoteDetailId,
-                                ]);
+                                $replacementRecord = app(\Modules\Product\Services\SerialReactivationService::class)->reactivate(
+                                    $replacementRecord,
+                                    [
+                                        'location_id' => $targetLocationId,
+                                        'is_broken' => false,
+                                        'received_note_detail_id' => $finalReceivedNoteDetailId,
+                                    ],
+                                    [
+                                        'allowed_statuses' => [
+                                            ProductSerialNumber::STATUS_RETURNED,
+                                            ProductSerialNumber::STATUS_BROKEN,
+                                            ProductSerialNumber::STATUS_SOLD,
+                                        ],
+                                        'allow_broken' => true,
+                                    ]
+                                );
 
                                 // Link via pivot for M:N support (in addition to legacy FK for backward compat)
                                 if ($sourceReceivedNoteDetail) {

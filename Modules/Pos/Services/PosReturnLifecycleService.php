@@ -2817,6 +2817,57 @@ class PosReturnLifecycleService
             // capacity is not reopened for acquired units, and an ambiguous non-serialized split blocks receiving until
             // it is declared (never guessed).
             $allSerialIds = collect($detail->serial_number_ids ?? [])->map(fn ($id) => (int) $id)->filter()->values();
+            if ($allSerialIds->isNotEmpty() && $dispatchDetail) {
+                $lockedReturnSerials = \Modules\Product\Entities\ProductSerialNumber::query()
+                    ->whereIn('id', $allSerialIds)
+                    ->orderBy('id')
+                    ->lockForUpdate()
+                    ->get();
+                $boundaryService = app(\Modules\Product\Services\SerialAcquisitionBoundaryService::class);
+                foreach ($lockedReturnSerials as $lockedSerial) {
+                    // 1. Direct current dispatch on the selected source sale (e.g. ordinary sale or resale)
+                    $allowed = (int) $lockedSerial->dispatch_detail_id === (int) $dispatchDetail->id
+                        && $boundaryService->isDispatchDetailCurrentForSerial(
+                            (int) $lockedSerial->id,
+                            (int) $dispatchDetail->id,
+                        );
+
+                    // 2. Otherwise check for a completed replacement handoff within the selected source sale lineage
+                    if (! $allowed) {
+                        $replacementLine = \Modules\Pos\Entities\PosReturnLine::query()
+                            ->where('replacement_serial_id', (int) $lockedSerial->id)
+                            ->where('resolution', \Modules\Pos\Entities\PosReturnLine::RESOLUTION_PRODUCT_REPLACEMENT)
+                            ->where(function ($q) use ($dispatchDetail) {
+                                $q->where('dispatch_detail_id', (int) $dispatchDetail->id)
+                                    ->orWhere('sale_id', (int) $dispatchDetail->sale_id);
+                            })
+                            ->whereHas('posReturn', function ($q) {
+                                $q->where('status', \Modules\Pos\Entities\PosReturn::STATUS_COMPLETED)
+                                    ->where('is_reversed', false);
+                            })
+                            ->with('posReturn')
+                            ->orderByDesc('id')
+                            ->first();
+
+                        if ($replacementLine) {
+                            $handoffAt = $replacementLine->posReturn?->approved_at
+                                ?? $replacementLine->posReturn?->created_at
+                                ?? $replacementLine->created_at;
+                            $allowed = $boundaryService->isOccurrenceAllowedByBoundary(
+                                (int) $lockedSerial->id,
+                                null,
+                                $handoffAt ? \Carbon\Carbon::parse($handoffAt) : null,
+                            );
+                        }
+                    }
+
+                    if (! $allowed) {
+                        throw new \RuntimeException(
+                            "Nomor seri {$lockedSerial->serial_number} telah diakuisisi ulang setelah pengiriman penjualan terkait dan tidak dapat diproses pada retur POS ini."
+                        );
+                    }
+                }
+            }
             $ownership = app(\Modules\Consignment\Services\ConsignmentBuyoutReturnOwnershipService::class)
                 ->resolveForReceive($detail, $dispatchDetail, $allSerialIds, (float) $quantity, $actorId);
             $parts = [];

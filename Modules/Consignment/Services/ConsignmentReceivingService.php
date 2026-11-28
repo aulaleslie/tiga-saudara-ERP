@@ -375,20 +375,19 @@ class ConsignmentReceivingService
                     foreach ($detail->pending_serial_numbers as $serialString) {
                         $serialNumber = ProductSerialNumber::where('serial_number', $serialString)
                             ->where('product_id', $detail->product_id)
+                            ->lockForUpdate()
                             ->first();
 
                         if ($serialNumber) {
-                            if ($serialNumber->status === ProductSerialNumber::STATUS_ACTIVE) {
-                                throw new Exception("Nomor seri '{$serialString}' sudah aktif di sistem.");
-                            }
-                            $serialNumber->update([
-                                'location_id' => $locationId,
-                                'status' => ProductSerialNumber::STATUS_ACTIVE,
-                                'tax_id' => $detail->tax_id,
-                                'consignment_receiving_detail_id' => $detail->id,
-                                'is_broken' => false,
-                                'is_in_return_process' => false,
-                            ]);
+                            $serialNumber = app(\Modules\Product\Services\SerialReactivationService::class)->reactivate(
+                                $serialNumber,
+                                [
+                                    'location_id' => $locationId,
+                                    'tax_id' => $detail->tax_id,
+                                    'consignment_receiving_detail_id' => $detail->id,
+                                    'is_broken' => false,
+                                ]
+                            );
                         } else {
                             $serialNumber = ProductSerialNumber::create([
                                 'product_id' => $detail->product_id,

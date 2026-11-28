@@ -278,6 +278,174 @@ class ReceiveSoldSerialNumberTest extends TestCase
         // 5. Assertions
         $serial->refresh();
         $this->assertEquals(ProductSerialNumber::STATUS_ACTIVE, $serial->status);
+        $this->assertNull($serial->dispatch_detail_id);
         $this->assertEquals(1, $product->fresh()->product_quantity);
+    }
+
+    public function test_cross_business_repurchase_clears_real_dispatch_link_and_allows_resale()
+    {
+        // Business 2 setup (non-tax repurchase destination)
+        $biz2 = Setting::create([
+            'id' => 2,
+            'company_name' => 'Business 2',
+            'company_email' => 'biz2@company.com',
+            'company_phone' => '654321',
+            'notification_email' => 'notify2@company.com',
+            'default_currency_id' => 1,
+            'default_currency_position' => 'prefix',
+            'footer_text' => 'Footer 2',
+            'company_address' => 'Address 2',
+        ]);
+        $loc2 = \Modules\Setting\Entities\Location::create([
+            'id' => 2,
+            'name' => 'Business 2 Warehouse',
+            'setting_id' => $biz2->id,
+        ]);
+
+        $product = Product::create([
+            'product_name' => 'Cross Biz Product',
+            'product_code' => 'CBP001',
+            'product_unit' => 'pc',
+            'product_cost' => 1000,
+            'product_price' => 2000,
+            'product_quantity' => 0,
+            'product_stock_alert' => 1,
+            'setting_id' => $this->setting->id,
+            'category_id' => 1,
+            'product_barcode_symbology' => 'C128',
+            'unit_id' => 1,
+            'stock_managed' => 1,
+            'serial_number_required' => 1,
+        ]);
+
+        // Seed real original dispatch on Business 1
+        \Modules\People\Entities\Customer::create([
+            'id' => 1,
+            'setting_id' => $this->setting->id,
+            'customer_name' => 'Cust',
+            'customer_email' => 'cust@example.com',
+            'customer_phone' => '08123',
+            'city' => 'Jakarta',
+            'country' => 'Indonesia',
+            'address' => 'Address',
+        ]);
+        \Modules\Sale\Entities\Sale::create([
+            'id' => 1,
+            'date' => now()->subDays(5),
+            'reference' => 'SL-CB-1',
+            'customer_id' => 1,
+            'customer_name' => 'Cust',
+            'setting_id' => $this->setting->id,
+            'tax_percentage' => 0,
+            'tax_amount' => 0,
+            'discount_percentage' => 0,
+            'discount_amount' => 0,
+            'shipping_amount' => 0,
+            'total_amount' => 2000,
+            'paid_amount' => 2000,
+            'due_amount' => 0,
+            'status' => 'Completed',
+            'payment_status' => 'Paid',
+            'payment_method' => 'Cash',
+        ]);
+        \Modules\Sale\Entities\SaleDetails::create([
+            'id' => 1,
+            'sale_id' => 1,
+            'product_id' => $product->id,
+            'product_name' => $product->product_name,
+            'product_code' => $product->product_code,
+            'quantity' => 1,
+            'price' => 2000,
+            'unit_price' => 2000,
+            'sub_total' => 2000,
+            'product_discount_amount' => 0,
+            'product_tax_amount' => 0,
+        ]);
+        DB::table('dispatches')->insert([
+            'id' => 50,
+            'sale_id' => 1,
+            'dispatch_date' => now()->subDays(5),
+            'status' => 'Completed',
+            'created_at' => now()->subDays(5),
+            'updated_at' => now()->subDays(5),
+        ]);
+        DB::table('dispatch_details')->insert([
+            'id' => 500,
+            'dispatch_id' => 50,
+            'sale_id' => 1,
+            'sale_detail_id' => 1,
+            'product_id' => $product->id,
+            'location_id' => 1,
+            'dispatched_quantity' => 1,
+            'serial_numbers' => json_encode(['SN-CROSS-BIZ-01']),
+            'created_at' => now()->subDays(5),
+            'updated_at' => now()->subDays(5),
+        ]);
+
+        $serial = ProductSerialNumber::create([
+            'product_id' => $product->id,
+            'location_id' => 1,
+            'serial_number' => 'SN-CROSS-BIZ-01',
+            'status' => ProductSerialNumber::STATUS_SOLD,
+            'dispatch_detail_id' => 500,
+        ]);
+
+        // Repurchase at Business 2 (non-tax)
+        session(['setting_id' => $biz2->id]);
+        $purchase = Purchase::create([
+            'date' => now(),
+            'due_date' => now()->addDays(30),
+            'reference' => 'PO-BIZ2-001',
+            'supplier_id' => 1,
+            'supplier_name' => 'Supplier A',
+            'status' => Purchase::STATUS_APPROVED,
+            'payment_status' => 'Unpaid',
+            'payment_method' => 'Cash',
+            'total_amount' => 1000,
+            'paid_amount' => 0,
+            'due_amount' => 1000,
+            'setting_id' => $biz2->id,
+        ]);
+        $detail = PurchaseDetail::create([
+            'purchase_id' => $purchase->id,
+            'product_id' => $product->id,
+            'product_name' => $product->product_name,
+            'product_code' => $product->product_code,
+            'quantity' => 1,
+            'price' => 1000,
+            'unit_price' => 1000,
+            'sub_total' => 1000,
+            'product_discount_amount' => 0,
+            'product_tax_amount' => 0,
+            'tax_id' => null,
+        ]);
+
+        $this->post(route('purchases.storeReceive', $purchase->id), [
+            'received' => [$detail->id => 1],
+            'serial_numbers' => [$detail->id => ['SN-CROSS-BIZ-01']],
+            'location_id' => $loc2->id,
+        ])->assertSessionHasNoErrors()->assertRedirect();
+
+        $receivedNote = ReceivedNote::where('po_id', $purchase->id)->firstOrFail();
+        $this->post(route('receivings.approve', $receivedNote->id))->assertSessionHasNoErrors();
+
+        $serial->refresh();
+        $this->assertEquals(ProductSerialNumber::STATUS_ACTIVE, $serial->status);
+        $this->assertNull($serial->dispatch_detail_id);
+        $this->assertEquals($loc2->id, $serial->location_id);
+        $this->assertNull($serial->tax_id);
+        $this->assertEquals(1, $product->fresh()->product_quantity);
+
+        // Original dispatch snapshot preserved
+        $this->assertNotNull(DB::table('dispatch_details')->where('id', 500)->first());
+
+        // Subsequent resale assigns new dispatch link
+        $serial->update([
+            'status' => ProductSerialNumber::STATUS_SOLD,
+            'dispatch_detail_id' => 600,
+        ]);
+        $serial->refresh();
+        $this->assertEquals(ProductSerialNumber::STATUS_SOLD, $serial->status);
+        $this->assertEquals(600, $serial->dispatch_detail_id);
     }
 }

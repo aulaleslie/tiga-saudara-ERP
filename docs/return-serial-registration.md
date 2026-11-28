@@ -102,3 +102,23 @@ Initial claims consume source quantity exactly once; later serial occurrences of
    reduces the original dispatch line to 2 (`applyReceivedDispatchQuantityAdjustments`) and the replacement row to 0.
 
 Initial quantity claims = rows with `pending_serial` / unknown text. Subsequent occurrences = rows addressed by a serial id.
+
+
+## Acquisition Boundaries and Unresolved Claims
+
+### Acquisition Boundaries
+- Approved purchase receiving (`ReceivedNoteDetail`), approved consignment receiving (`ConsignmentReceivingDetail`), and purchase-return replacement receiving for a separately reacquired replacement serial establish a new acquisition boundary on that serial (`SerialAcquisitionBoundaryService`).
+- Same-unit repair/release does **not** sever the serial's current acquisition boundary.
+- Standard Sales Return (`StandardReturnClaimService`, `RegisteredOccurrences`, `StandardReturnCustodyService`) and POS Return (`PosReturnSerialReplacementChainResolver`, `PosReturnLifecycleService`) enforce this boundary at lookup, submission, and locked receiving/execution time:
+  - A pre-acquisition sale cannot claim a serial after a later legitimate acquisition, including after resale or through historical registration/replacement fallbacks.
+  - Historical root attribution and consumed-entitlement accounting (`RegisteredOccurrences::consumedFromDetails()`) remain intact so earlier consumed units are not reopened.
+  - Same-acquisition repair/replacement returns and returns against a new post-acquisition sale remain valid.
+
+### Unresolved Claims Blocking Reacquisition
+- Reacquisition via purchase receiving, consignment receiving, or purchase-return replacement receiving (`SerialReactivationService` + `SerialClaimBlockerService`) validates under serial and evidence locks and rejects any serial with:
+  - Active held sale-return custody (`sale_return_custodies`)
+  - Active transfer or consignment serial claims
+  - Unresolved standard Sales Return claims (non-rejected, non-cancelled, non-completed)
+  - Unresolved POS Return claims (non-rejected, non-cancelled, non-completed, non-archived, non-reversed)
+  - In-return-process purchase-return markers
+- Rejection identifies the blocking document reference and rolls back all receiving/stock/serial mutations atomically.

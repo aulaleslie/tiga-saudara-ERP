@@ -1473,22 +1473,19 @@ class PurchaseController extends Controller
                                         ->first();
 
                                     if ($existingSerial) {
-                                        $serialCheck = $serialValidationService->validateExistingSerial($existingSerial, (string) $serialNumber);
-                                        if ($serialCheck['valid']) {
-                                            // Reactivate existing serial
-                                            $existingSerial->update([
-                                                'status' => ProductSerialNumber::STATUS_ACTIVE,
-                                                'location_id' => $receivedNote->location_id,
-                                                'tax_id' => $purchaseDetail->tax_id,
-                                                'purchase_return_id' => null,
-                                                'is_in_return_process' => false,
-                                            ]);
-                                            $existingSerial->receivedNoteDetails()->syncWithoutDetaching([$detail->id]);
-                                            $serialRecord = $existingSerial;
-                                        } else {
+                                        try {
+                                            $serialRecord = app(\Modules\Product\Services\SerialReactivationService::class)->reactivate(
+                                                $existingSerial,
+                                                [
+                                                    'location_id' => $receivedNote->location_id,
+                                                    'tax_id' => $purchaseDetail->tax_id,
+                                                ]
+                                            );
+                                            $serialRecord->receivedNoteDetails()->syncWithoutDetaching([$detail->id]);
+                                        } catch (\Modules\Product\Exceptions\SerialReactivationBlockedException $e) {
                                             throw new ReceivingApprovalConflict(
                                                 'serial_conflict',
-                                                "Serial number {$serialNumber}: {$serialCheck['message']}"
+                                                $e->getMessage()
                                             );
                                         }
                                     } else {

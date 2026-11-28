@@ -6,6 +6,11 @@ use Modules\Product\Entities\ProductSerialNumber;
 
 class ReceivingSerialNumberValidationService
 {
+    public function __construct(
+        private readonly ?SerialClaimBlockerService $blockerService = null,
+    ) {
+    }
+
     /**
      * Validate a serial number for purchase or consignment receiving.
      * Reconciles policy across AJAX endpoints and backend services.
@@ -54,6 +59,16 @@ class ReceivingSerialNumberValidationService
             return [
                 'valid' => false,
                 'message' => 'Serial number rusak (broken).',
+            ];
+        }
+
+        $blocker = ($this->blockerService ?? app(SerialClaimBlockerService::class))->findBlocker($serial, lock: false);
+        if ($blocker !== null) {
+            return [
+                'valid' => false,
+                'message' => $blocker['message'],
+                'blocker_type' => $blocker['type'],
+                'document_reference' => $blocker['document_reference'],
             ];
         }
 

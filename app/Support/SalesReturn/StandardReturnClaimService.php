@@ -192,13 +192,32 @@ class StandardReturnClaimService
             return null;
         }
 
-        $owned = ProductSerialNumber::query()
+        $boundaryService = app(\Modules\Product\Services\SerialAcquisitionBoundaryService::class);
+        $sourceDispatchDetailId = (int) $source['dispatch_detail_id'];
+
+        // Lock serial rows in deterministic order when inside a transaction so claim creation
+        // serializes with concurrent reacquisition on the same serial.
+        $lockedQuery = ProductSerialNumber::query()
             ->whereIn('id', $serialIds)
-            ->where('dispatch_detail_id', $source['dispatch_detail_id'])
-            ->count();
-        // A replacement standing in for a return-registered unit belongs to that unit's source line.
-        $owned += $serialIds->filter(fn ($id) => ! ProductSerialNumber::query()->whereKey($id)->where('dispatch_detail_id', $source['dispatch_detail_id'])->exists()
-            && \App\Support\SalesReturn\SerialRegistration\RegisteredOccurrences::sourceDispatchDetailId((int) $id) === (int) $source['dispatch_detail_id'])->count();
+            ->orderBy('id');
+        if (\Illuminate\Support\Facades\DB::transactionLevel() > 0) {
+            $lockedQuery->lockForUpdate();
+        }
+        $lockedSerials = $lockedQuery->get()->keyBy('id');
+
+        $owned = $serialIds->filter(function ($id) use ($sourceDispatchDetailId, $boundaryService, $lockedSerials) {
+            $serialId = (int) $id;
+            $serial = $lockedSerials->get($serialId);
+            if (! $serial) {
+                return false;
+            }
+
+            if ((int) $serial->dispatch_detail_id === $sourceDispatchDetailId) {
+                return $boundaryService->isDispatchDetailCurrentForSerial($serialId, $sourceDispatchDetailId);
+            }
+
+            return \App\Support\SalesReturn\SerialRegistration\RegisteredOccurrences::sourceDispatchDetailId($serialId) === $sourceDispatchDetailId;
+        })->count();
 
         if ($owned !== $serialIds->count()) {
             return 'Nomor seri tidak berasal dari pengiriman terkait.';

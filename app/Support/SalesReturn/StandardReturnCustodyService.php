@@ -108,10 +108,17 @@ class StandardReturnCustodyService
                 if ($serials->count() !== $serialIds->count()) {
                     throw new \RuntimeException('Sebagian nomor seri tidak ditemukan.');
                 }
+                $boundaryService = app(\Modules\Product\Services\SerialAcquisitionBoundaryService::class);
                 foreach ($serials as $serial) {
-                    if ((int) $serial->dispatch_detail_id !== (int) $dispatchDetail->id
-                        && \App\Support\SalesReturn\SerialRegistration\RegisteredOccurrences::sourceDispatchDetailId((int) $serial->id) !== (int) $dispatchDetail->id) {
-                        throw new \RuntimeException('Nomor seri tidak berasal dari pengiriman penjualan ini.');
+                    $matchesDirect = (int) $serial->dispatch_detail_id === (int) $dispatchDetail->id
+                        && $boundaryService->isDispatchDetailCurrentForSerial((int) $serial->id, (int) $dispatchDetail->id);
+                    $matchesRegistered = ! $matchesDirect
+                        && \App\Support\SalesReturn\SerialRegistration\RegisteredOccurrences::sourceDispatchDetailId((int) $serial->id) === (int) $dispatchDetail->id;
+
+                    if (! $matchesDirect && ! $matchesRegistered) {
+                        throw new \RuntimeException(
+                            "Nomor seri {$serial->serial_number} tidak berasal dari pengiriman penjualan ini atau telah diakuisisi ulang."
+                        );
                     }
                 }
             }

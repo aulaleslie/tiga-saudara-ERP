@@ -87,6 +87,18 @@ class PosReturnSerialReplacementChainResolver
                 );
             }
 
+            $occurrenceAt = $nextLine->posReturn?->approved_at ?? $nextLine->posReturn?->created_at ?? $nextLine->created_at;
+            $lineDispatchDetailId = $nextLine->dispatch_detail_id ? (int) $nextLine->dispatch_detail_id : $dispatchDetailId;
+            if (! app(\Modules\Product\Services\SerialAcquisitionBoundaryService::class)->isOccurrenceAllowedByBoundary(
+                $nextSerialId,
+                $lineDispatchDetailId,
+                $occurrenceAt ? \Carbon\Carbon::parse($occurrenceAt) : null,
+            )) {
+                throw new \Exception(
+                    "acquisition_boundary_crossed: Serial pengganti #{$nextSerialId} telah diakuisisi ulang setelah transaksi retur #{$nextLine->pos_return_id}."
+                );
+            }
+
             $visitedLineIds[$nextLine->id] = true;
             $currentLine = $nextLine;
             $current = $nextSerialId;
