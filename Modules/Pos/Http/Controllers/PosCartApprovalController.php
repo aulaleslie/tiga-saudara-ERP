@@ -38,6 +38,12 @@ class PosCartApprovalController extends Controller
             ], 422);
         }
 
+        if (strcasecmp($actionType, \Modules\Pos\Entities\PosActionApprovalRequest::ACTION_RETURN_REFUND_PAYOUT) === 0) {
+            return response()->json([
+                'message' => 'Permintaan persetujuan pembayaran retur harus diajukan melalui endpoint Pembayaran Retur.',
+            ], 422);
+        }
+
         $settingId = $this->currentSettingId();
         $sessionId = $this->activeSessionId($request);
 

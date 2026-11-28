@@ -106,8 +106,8 @@ class PosReturnLifecycleService
                 }
 
                 $this->applyReceivedDispatchQuantityAdjustments($posReturn);
-                $this->executeResolvedLineEffects($posReturn, $actorId, $approvedAt);
-                $this->finalizeApprovalExecution($posReturn, $actorId, $approvedAt);
+                $deferredClaimSaleReturnIds = $this->executeResolvedLineEffects($posReturn, $actorId, $approvedAt);
+                $this->finalizeApprovalExecution($posReturn, $actorId, $approvedAt, $deferredClaimSaleReturnIds);
             });
         });
     }
@@ -470,12 +470,14 @@ class PosReturnLifecycleService
         \Modules\Pos\Entities\PosReturn $posReturn,
         ?int $actorId,
         \Illuminate\Support\Carbon $executedAt
-    ): void {
+    ): array {
         $this->applyEffectiveCostReversals($posReturn, $executedAt);
 
         $this->commitRoundingContextAllocations($posReturn, $actorId);
 
         $transferService = app(PosReplacementAccountingTransferService::class);
+        $deferredClaimAllocations = [];
+        $totalDebtReductionMinor = 0;
 
         foreach ($posReturn->saleReturns as $saleReturn) {
             $details = $saleReturn->saleReturnDetails;
@@ -563,9 +565,22 @@ class PosReturnLifecycleService
                 ? min($saleReturnDue, (float) ($correction['debt_reduction'] ?? 0.0))
                 : 0.0;
 
-            if ($cashSettlementAmount > 0) {
-                $this->applyCashSettlementForSaleReturn($saleReturn, $cashSettlementAmount, $executedAt, $actorId, $debtReduction);
-            } elseif ($commercialCashReturnDetails->isNotEmpty() || $debtReduction > 0) {
+            $cashSettlementMinor = \Modules\Pos\Entities\PosReturnRefundClaim::toMinorUnits($cashSettlementAmount);
+            $debtReductionMinor = \Modules\Pos\Entities\PosReturnRefundClaim::toMinorUnits($debtReduction);
+            $totalDebtReductionMinor += $debtReductionMinor;
+
+            if ($cashSettlementMinor > 0) {
+                $this->deferCashRefundClaimForSaleReturn($saleReturn, $cashSettlementAmount, $debtReduction);
+                $deferredClaimAllocations[] = [
+                    'sale_return_id' => (int) $saleReturn->id,
+                    'sale_id' => $saleReturn->sale_id ? (int) $saleReturn->sale_id : null,
+                    'owner_setting_id' => $saleReturn->setting_id ? (int) $saleReturn->setting_id : null,
+                    'refund_amount' => \Modules\Pos\Entities\PosReturnRefundClaim::fromMinorUnits($cashSettlementMinor),
+                    'refund_amount_minor' => $cashSettlementMinor,
+                    'debt_reduction_amount' => \Modules\Pos\Entities\PosReturnRefundClaim::fromMinorUnits($debtReductionMinor),
+                    'debt_reduction_minor' => $debtReductionMinor,
+                ];
+            } elseif ($commercialCashReturnDetails->isNotEmpty() || $debtReductionMinor > 0) {
                 $this->applyZeroRefundSettlementForSaleReturn($saleReturn, $executedAt, $actorId, $debtReduction);
             }
 
@@ -617,6 +632,42 @@ class PosReturnLifecycleService
                 }
             }
         }
+
+        if (empty($deferredClaimAllocations)) {
+            return [];
+        }
+
+        $totalRefundMinor = array_sum(array_column($deferredClaimAllocations, 'refund_amount_minor'));
+
+        $claim = \Modules\Pos\Entities\PosReturnRefundClaim::create([
+            'pos_return_id' => (int) $posReturn->id,
+            'setting_id' => (int) $posReturn->setting_id,
+            'amount' => \Modules\Pos\Entities\PosReturnRefundClaim::fromMinorUnits($totalRefundMinor),
+            'amount_minor' => $totalRefundMinor,
+            'debt_reduction_amount' => \Modules\Pos\Entities\PosReturnRefundClaim::fromMinorUnits($totalDebtReductionMinor),
+            'debt_reduction_minor' => $totalDebtReductionMinor,
+            'policy_version' => \Modules\Pos\Entities\PosReturnRefundClaim::POLICY_DEFERRED_CASH_PAYOUT_V1,
+            'version' => 1,
+            'status' => \Modules\Pos\Entities\PosReturnRefundClaim::STATUS_UNPAID,
+            'approved_by' => $actorId,
+            'approved_at' => $executedAt,
+        ]);
+
+        foreach ($deferredClaimAllocations as $allocation) {
+            \Modules\Pos\Entities\PosReturnRefundClaimAllocation::create([
+                'pos_return_refund_claim_id' => $claim->id,
+                'pos_return_id' => (int) $posReturn->id,
+                'sale_return_id' => $allocation['sale_return_id'],
+                'sale_id' => $allocation['sale_id'],
+                'owner_setting_id' => $allocation['owner_setting_id'],
+                'refund_amount' => $allocation['refund_amount'],
+                'refund_amount_minor' => $allocation['refund_amount_minor'],
+                'debt_reduction_amount' => $allocation['debt_reduction_amount'],
+                'debt_reduction_minor' => $allocation['debt_reduction_minor'],
+            ]);
+        }
+
+        return array_column($deferredClaimAllocations, 'sale_return_id');
     }
 
     protected function commitRoundingContextAllocations(\Modules\Pos\Entities\PosReturn $posReturn, ?int $actorId): void
@@ -1235,6 +1286,26 @@ class PosReturnLifecycleService
                 throw new \RuntimeException('Serial yang diretur sudah diganti oleh serial lain dan tidak lagi dipegang oleh pelanggan.');
             }
         }
+    }
+
+    protected function deferCashRefundClaimForSaleReturn(
+        \Modules\SalesReturn\Entities\SaleReturn $saleReturn,
+        float $refundAmount,
+        float $debtReduction = 0.0
+    ): void {
+        $settledTotal = (float) $saleReturn->paid_amount + $debtReduction;
+        $newDueAmount = max(0.0, round((float) $saleReturn->total_amount - $settledTotal, 2));
+        if ($newDueAmount <= 0.0 && $refundAmount > 0.0) {
+            $newDueAmount = round($refundAmount, 2);
+        }
+
+        $saleReturn->update([
+            'paid_amount' => (float) $saleReturn->paid_amount,
+            'due_amount' => $newDueAmount,
+            'payment_status' => ((float) $saleReturn->paid_amount) > 0 ? 'Partial' : 'Unpaid',
+            'settled_at' => null,
+            'settled_by' => null,
+        ]);
     }
 
     protected function applyCashSettlementForSaleReturn(
@@ -2369,9 +2440,25 @@ class PosReturnLifecycleService
     protected function finalizeApprovalExecution(
         \Modules\Pos\Entities\PosReturn $posReturn,
         ?int $actorId,
-        \Illuminate\Support\Carbon $completedAt
+        \Illuminate\Support\Carbon $completedAt,
+        array $deferredClaimSaleReturnIds = []
     ): void {
+        $deferredLookup = array_flip(array_map('intval', $deferredClaimSaleReturnIds));
+        $hasDeferredCashClaim = ! empty($deferredLookup);
+
         foreach ($posReturn->saleReturns as $saleReturn) {
+            if (isset($deferredLookup[(int) $saleReturn->id])) {
+                $saleReturn->update([
+                    'status' => 'AWAITING SETTLEMENT',
+                    'approval_status' => 'APPROVED',
+                    'approved_by' => $actorId,
+                    'approved_at' => $completedAt,
+                    'settled_by' => null,
+                    'settled_at' => null,
+                ]);
+                continue;
+            }
+
             $saleReturn->update([
                 'status' => 'COMPLETED',
                 'approval_status' => 'APPROVED',
@@ -2386,14 +2473,16 @@ class PosReturnLifecycleService
         }
 
         $posReturn->update([
-            'status' => \Modules\Pos\Entities\PosReturn::STATUS_COMPLETED,
+            'status' => $hasDeferredCashClaim
+                ? \Modules\Pos\Entities\PosReturn::STATUS_AWAITING_SETTLEMENT
+                : \Modules\Pos\Entities\PosReturn::STATUS_COMPLETED,
             'approval_status' => \Modules\Pos\Entities\PosReturn::APPROVAL_STATUS_APPROVED,
             'approved_by' => $actorId,
             'approved_at' => $completedAt,
             'received_by' => $posReturn->received_by ?? $actorId,
             'received_at' => $posReturn->received_at ?? $completedAt,
-            'settled_by' => $actorId,
-            'settled_at' => $completedAt,
+            'settled_by' => $hasDeferredCashClaim ? null : $actorId,
+            'settled_at' => $hasDeferredCashClaim ? null : $completedAt,
         ]);
     }
 
@@ -2941,6 +3030,10 @@ class PosReturnLifecycleService
             $this->assertManualCorrectionIsNotRequired($posReturn);
             $this->assertNoMixedWorkflowHistoryUnderLock($posReturn);
 
+            if ($posReturn->refundClaim()->exists()) {
+                throw new \RuntimeException('Retur POS ini memiliki klaim pembayaran tunai dan harus dibayarkan melalui menu Pembayaran Retur di POS.');
+            }
+
             if ($posReturn->return_option !== \Modules\Pos\Entities\PosReturn::OPTION_CASH_RETURN) {
                 throw new \Exception('Hanya retur dengan opsi kembali uang yang dapat diproses sebagai pengembalian tunai.');
             }
@@ -3222,6 +3315,10 @@ class PosReturnLifecycleService
                 ->firstOrFail();
 
             $this->assertManualCorrectionIsNotRequired($posReturn);
+
+            if ($posReturn->hasPaidRefundPayout()) {
+                throw new \RuntimeException('Retur POS yang sudah dibayarkan tunai tidak dapat dibatalkan atau diarsipkan melalui aksi biasa.');
+            }
 
             $this->assertCanBeReversedBeforeReceiving($posReturn, $targetStatus);
 

@@ -192,6 +192,7 @@ document.addEventListener('DOMContentLoaded', function () {
         'QTY_REDUCE': '<span class="badge bg-info text-dark">Kurangi Qty Produk</span>',
         'LINE_UNIT_PRICE_OVERRIDE': '<span class="badge bg-primary">Ubah Harga Satuan</span>',
         'LINE_TOTAL_OVERRIDE': '<span class="badge bg-info text-dark">Ubah Total Baris</span>',
+        'RETURN_REFUND_PAYOUT': '<span class="badge bg-success">Pembayaran Retur Tunai</span>',
         // Retired actions: still labelled so historical rows render read-only.
         'PRICE_OVERRIDE': '<span class="badge bg-secondary">Ubah Harga Jual (dipensiunkan)</span>',
         'TOTAL_PRICE_OVERRIDE': '<span class="badge bg-secondary">Ubah Total Keranjang (dipensiunkan)</span>'
@@ -261,6 +262,16 @@ document.addEventListener('DOMContentLoaded', function () {
                             + `<br><small class="text-muted">Baris #${escapeHtml(payload.line_id || req.target_id)}</small>`
                             + `<br><small class="text-primary">${valueLabel}: ${rp(sourceValue)} &rarr; ${rp(requestedValue)} (${deltaSign}${rp(delta)})</small>`
                             + reason;
+                    } else if (req.action_type === 'RETURN_REFUND_PAYOUT') {
+                        const payload = req.request_payload || {};
+                        const amountMajor = Number(payload.amount_minor || 0) / 100;
+                        const methods = Array.isArray(payload.original_payment_methods) && payload.original_payment_methods.length
+                            ? payload.original_payment_methods.map(m => escapeHtml(m)).join(', ')
+                            : '-';
+                        targetHtml = `<strong>${escapeHtml(payload.return_reference || ('Klaim #' + req.target_id))}</strong>`
+                            + `<br><small class="text-muted">Struk: ${escapeHtml(payload.receipt_number || '-')} | Pelanggan: ${escapeHtml(payload.customer_name || '-')}</small>`
+                            + `<br><small class="text-success fw-semibold">Nominal Tunai: Rp${amountMajor.toLocaleString('id-ID')}</small>`
+                            + `<br><small class="text-muted">Metode Awal: ${methods}</small>`;
                     } else if (req.action_type === 'PRICE_OVERRIDE') {
                         // Historical only; never created for new requests.
                         const requestedPrice = Number(req.request_payload?.unit_price || 0);

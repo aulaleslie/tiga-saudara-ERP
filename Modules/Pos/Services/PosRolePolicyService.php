@@ -70,6 +70,28 @@ class PosRolePolicyService
             && $this->hasRequestDebtCheckoutAuthority($user);
     }
 
+    public function hasDirectReturnPayoutAuthority(User $user): bool
+    {
+        return $user->hasRole('Super Admin') || $user->can('pos.returns.payout');
+    }
+
+    public function hasRequestReturnPayoutAuthority(User $user): bool
+    {
+        return $user->can('pos.returns.payout.request');
+    }
+
+    public function hasReturnPayoutAuthority(User $user): bool
+    {
+        return $this->hasDirectReturnPayoutAuthority($user)
+            || $this->hasRequestReturnPayoutAuthority($user);
+    }
+
+    public function requiresReturnPayoutApproval(User $user): bool
+    {
+        return ! $this->hasDirectReturnPayoutAuthority($user)
+            && $this->hasRequestReturnPayoutAuthority($user);
+    }
+
     public function hasCheckoutAuthority(User $user): bool
     {
         return $this->hasPaymentCheckoutAuthority($user)

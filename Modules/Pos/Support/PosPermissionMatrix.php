@@ -62,6 +62,8 @@ final class PosPermissionMatrix
                     'pos.returns.receive',
                     'pos.returns.settle',
                     'pos.returns.dispatch',
+                    'pos.returns.payout',
+                    'pos.returns.payout.request',
                     'pos.checkout.debt',
                     'pos.kasBon.collect',
                 ],
@@ -164,6 +166,8 @@ final class PosPermissionMatrix
                     'pos.returns.receive',
                     'pos.returns.settle',
                     'pos.returns.dispatch',
+                    'pos.returns.payout',
+                    'pos.returns.payout.request',
                 ],
             ],
         ];

@@ -181,6 +181,13 @@ class PosSessionSummaryService
         }
         $kasBonNonCashTotal = round($kasBonNonCashTotal, 2);
 
+        // Calculate return refund payout outflows attributed to this paying session
+        $returnRefundOutEvents = $session->cashEvents->filter(
+            fn ($event) => (string) $event->event_type === \Modules\Pos\Entities\PosSessionCashEvent::EVENT_RETURN_REFUND_OUT
+        );
+        $returnRefundOutCount = $returnRefundOutEvents->count();
+        $returnRefundOutTotal = round((float) $returnRefundOutEvents->sum('amount'), 2);
+
         // Load cash event timeline
         $cashEvents = $session->cashEvents
             ->sortByDesc('occurred_at')
@@ -230,6 +237,8 @@ class PosSessionSummaryService
             'kas_bon_net_cash_total' => $kasBonNetCashTotal,
             'kas_bon_cash_total' => $kasBonNetCashTotal,
             'kas_bon_non_cash_total' => $kasBonNonCashTotal,
+            'return_refund_out_count' => (int) $returnRefundOutCount,
+            'return_refund_out_total' => $returnRefundOutTotal,
         ];
     }
 }

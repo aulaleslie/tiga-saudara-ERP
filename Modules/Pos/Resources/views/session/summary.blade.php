@@ -80,6 +80,10 @@
                                 <span>└ Kas Bon Non-Tunai</span>
                                 <span class="fw-semibold text-dark">{{ format_currency($kas_bon_non_cash_total ?? 0) }}</span>
                             </div>
+                            <div class="d-flex justify-content-between mb-3 border-bottom pb-2">
+                                <span class="text-muted">Pembayaran Retur Tunai ({{ $return_refund_out_count ?? 0 }})</span>
+                                <span class="fw-bold text-danger">-{{ format_currency($return_refund_out_total ?? 0) }}</span>
+                            </div>
                         @endif
 
                         @if($terminal_id)
@@ -140,6 +144,7 @@
                                 <button type="button" class="btn btn-sm rounded-pill filter-btn" data-filter="CASH_SALE_IN">Penjualan</button>
                                 <button type="button" class="btn btn-sm rounded-pill filter-btn" data-filter="KAS_BON_COLLECTION_IN">Kas Bon</button>
                                 <button type="button" class="btn btn-sm rounded-pill filter-btn" data-filter="SAFE_DROP_OUT">Pickup</button>
+                                <button type="button" class="btn btn-sm rounded-pill filter-btn" data-filter="RETURN_REFUND_OUT">Retur Tunai</button>
                                 <button type="button" class="btn btn-sm rounded-pill filter-btn" data-filter="OPEN_FLOAT">Modal</button>
                                 <button type="button" class="btn btn-sm rounded-pill filter-btn" data-filter="CHANGE_OUT">Kembalian</button>
                             </div>

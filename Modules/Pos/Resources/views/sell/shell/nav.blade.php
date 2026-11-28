@@ -10,6 +10,11 @@
                                             <i class="bi bi-wallet2 mr-1"></i> Bayar Kas Bon
                                         </button>
                                     @endcan
+                                    @if(auth()->user()->canAny(['pos.returns.payout', 'pos.returns.payout.request']))
+                                        <button type="button" id="pos-btn-pembayaran-retur" class="btn btn-outline-success font-weight-bold" data-toggle="modal" data-target="#posReturnCashPayoutModal">
+                                            <i class="bi bi-cash-coin mr-1"></i> Pembayaran Retur
+                                        </button>
+                                    @endif
                                     <div class="dropdown">
                                         <button class="btn btn-secondary dropdown-toggle" type="button" id="pos-nav-menu-dropdown" data-toggle="dropdown" aria-haspopup="true" aria-expanded="false">
                                             Menu

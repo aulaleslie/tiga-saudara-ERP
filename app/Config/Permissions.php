@@ -386,6 +386,8 @@ return [
         'pos.returns.receive' => 'Terima',
         'pos.returns.settle' => 'Penyelesaian',
         'pos.returns.dispatch' => 'Pengiriman',
+        'pos.returns.payout' => 'Pembayaran Retur Tunai Langsung',
+        'pos.returns.payout.request' => 'Ajukan Pembayaran Retur Tunai',
     ],
 
     'Pembayaran POS Global' => [

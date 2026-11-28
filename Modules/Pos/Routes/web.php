@@ -15,6 +15,7 @@ use Modules\Pos\Http\Controllers\PosReturnController;
 use Modules\Pos\Http\Controllers\PosPaymentImageController;
 use Modules\Pos\Http\Controllers\GlobalPosPaymentController;
 use Modules\Pos\Http\Controllers\PosKasBonCollectionController;
+use Modules\Pos\Http\Controllers\PosReturnRefundPayoutController;
 
 Route::group(['middleware' => ['auth', 'can:posPayments.global.access']], function () {
     Route::get('/pos/global-payments', [GlobalPosPaymentController::class, 'index'])->name('pos.global-payments.index');
@@ -81,6 +82,19 @@ Route::group(['middleware' => ['auth', 'role.setting', 'pos.enabled', 'can:pos.a
     Route::group(['middleware' => ['can:pos.returns.dispatch']], function () {
         Route::post('/pos/returns/{return}/dispatch', [PosReturnController::class, 'dispatch'])->name('pos.returns.dispatch')->whereNumber('return');
     });
+});
+
+Route::group(['middleware' => ['auth', 'role.setting', 'pos.enabled', 'can:pos.access']], function () {
+    Route::get('/pos/return-payouts', [PosReturnRefundPayoutController::class, 'index'])->name('pos.return-payouts.index');
+    Route::post('/pos/return-payouts/{claim}/request-approval', [PosReturnRefundPayoutController::class, 'requestApproval'])
+        ->name('pos.return-payouts.request-approval')
+        ->whereNumber('claim');
+    Route::get('/pos/return-payouts/approval-requests/{requestId}/status', [PosReturnRefundPayoutController::class, 'checkApprovalStatus'])
+        ->name('pos.return-payouts.approval-status')
+        ->whereNumber('requestId');
+    Route::post('/pos/return-payouts/{claim}/confirm', [PosReturnRefundPayoutController::class, 'confirm'])
+        ->name('pos.return-payouts.confirm')
+        ->whereNumber('claim');
 });
 
 Route::group(['middleware' => ['auth', 'role.setting', 'pos.enabled', 'can:pos.access', 'can:pos.sessions.view']], function () {

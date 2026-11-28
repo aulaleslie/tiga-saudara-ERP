@@ -96,6 +96,10 @@
                                         <td class="text-muted">- Pengambilan Kas</td>
                                         <td class="text-end fw-bold" id="finalizeSafeDrops"></td>
                                     </tr>
+                                    <tr id="finalizeReturnRefundOutRow" style="display: none;">
+                                        <td class="text-muted">- Pembayaran Retur Tunai</td>
+                                        <td class="text-end fw-bold text-danger" id="finalizeReturnRefundOut"></td>
+                                    </tr>
                                     <tr class="border-top-2">
                                         <td class="text-muted"><strong>Kas Ekspektasi</strong></td>
                                         <td class="text-end fw-bold" id="finalizeExpectedCash"></td>

@@ -142,6 +142,15 @@ class PosReconciliationService
             ->get()
             ->groupBy('pos_session_id');
 
+        // 6. Get Return Refund Payout Outflow Totals
+        $returnRefundOutTotals = \Modules\Pos\Entities\PosSessionCashEvent::query()
+            ->selectRaw('pos_session_id, COALESCE(SUM(amount), 0) as return_refund_out_total')
+            ->whereIn('pos_session_id', $sessionIds)
+            ->where('event_type', \Modules\Pos\Entities\PosSessionCashEvent::EVENT_RETURN_REFUND_OUT)
+            ->groupBy('pos_session_id')
+            ->get()
+            ->keyBy('pos_session_id');
+
         $result = [];
 
         foreach ($sessions as $session) {
@@ -157,6 +166,8 @@ class PosReconciliationService
             $posCashSalesTotal = $cTotals ? (float) $cTotals->pos_cash_sales_total : 0.0;
             $posNonCashSalesTotal = $cTotals ? (float) $cTotals->pos_non_cash_sales_total : 0.0;
             $safeDropTotal = $sdTotals ? (float) $sdTotals->safe_drop_total : 0.0;
+            $rroTotals = $returnRefundOutTotals->get($session->id);
+            $returnRefundOutTotal = $rroTotals ? (float) $rroTotals->return_refund_out_total : 0.0;
             
             $postedSalesTotal = ($mappedSales ? (float) $mappedSales->posted_sales_total : 0.0)
                 + ($legacySales ? (float) $legacySales->posted_sales_total : 0.0);
@@ -221,6 +232,7 @@ class PosReconciliationService
                 'pos_kas_bon_non_cash_total' => $collectionNonCash,
                 'pos_kas_bon_allocated_total' => $collectionAllocatedTotal,
                 'safe_drop_total' => round($safeDropTotal, 2),
+                'return_refund_out_total' => round($returnRefundOutTotal, 2),
                 'has_mismatch' => $hasMismatch,
                 'mismatch_details' => $hasMismatch ? implode('; ', $mismatchDetails) : null,
             ];

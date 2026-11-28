@@ -230,6 +230,17 @@ function populateFinalizeModal(session, fallbackSessionCode = NON_TERMINAL_LABEL
         setElText('finalizeChangeReturned', formatCurrency(changeReturned));
         setElText('finalizeSafeDrops', formatCurrency(safeDrops));
 
+        const returnRefundOutTotal = parseFloat(session.return_refund_out_total ?? 0);
+        const finalizeReturnRefundOutRow = document.getElementById('finalizeReturnRefundOutRow');
+        if (returnRefundOutTotal > 0) {
+            if (finalizeReturnRefundOutRow) {
+                finalizeReturnRefundOutRow.style.display = 'table-row';
+            }
+            setElText('finalizeReturnRefundOut', formatCurrency(returnRefundOutTotal));
+        } else if (finalizeReturnRefundOutRow) {
+            finalizeReturnRefundOutRow.style.display = 'none';
+        }
+
         const kasBonTotal = parseFloat(session.kas_bon_collection_total ?? session.pos_kas_bon_collection_total ?? 0);
         const kasBonNetCash = parseFloat(session.kas_bon_net_cash_total ?? session.pos_kas_bon_cash_total ?? 0);
         const kasBonNonCash = parseFloat(session.kas_bon_non_cash_total ?? session.pos_kas_bon_non_cash_total ?? 0);

@@ -115,6 +115,16 @@ class PosReturn extends Model
         return $this->hasMany(SaleReturn::class, 'pos_return_id');
     }
 
+    public function refundClaim()
+    {
+        return $this->hasOne(PosReturnRefundClaim::class, 'pos_return_id');
+    }
+
+    public function refundPayout()
+    {
+        return $this->hasOne(PosReturnRefundPayout::class, 'pos_return_id');
+    }
+
     public function posTransaction()
     {
         return $this->belongsTo(\Modules\Pos\Entities\PosTransaction::class);
@@ -236,8 +246,26 @@ class PosReturn extends Model
         ], true);
     }
 
+    public function hasUnpaidRefundClaim(): bool
+    {
+        $claim = $this->relationLoaded('refundClaim') ? $this->refundClaim : $this->refundClaim()->first();
+
+        return $claim !== null && $claim->isUnpaid();
+    }
+
+    public function hasPaidRefundPayout(): bool
+    {
+        $payout = $this->relationLoaded('refundPayout') ? $this->refundPayout : $this->refundPayout()->first();
+
+        return $payout !== null;
+    }
+
     public function getStatusLabelAttribute(): string
     {
+        if ($this->status === self::STATUS_AWAITING_SETTLEMENT && $this->hasUnpaidRefundClaim()) {
+            return 'Menunggu Pembayaran';
+        }
+
         return self::STATUS_LABELS[$this->status] ?? ucfirst(str_replace('_', ' ', $this->status));
     }
 

@@ -21,6 +21,7 @@ class PosActionApprovalRequest extends BaseModel
     public const ACTION_QTY_REDUCE = 'QTY_REDUCE';
     public const ACTION_TRANSACTION_CANCEL = 'TRANSACTION_CANCEL';
     public const ACTION_CHECKOUT_AS_DEBT = 'CHECKOUT_AS_DEBT';
+    public const ACTION_RETURN_REFUND_PAYOUT = 'RETURN_REFUND_PAYOUT';
 
     /**
      * Active row-scoped monetary overrides.
@@ -54,6 +55,7 @@ class PosActionApprovalRequest extends BaseModel
         self::ACTION_QTY_REDUCE,
         self::ACTION_TRANSACTION_CANCEL,
         self::ACTION_CHECKOUT_AS_DEBT,
+        self::ACTION_RETURN_REFUND_PAYOUT,
         self::ACTION_LINE_UNIT_PRICE_OVERRIDE,
         self::ACTION_LINE_TOTAL_OVERRIDE,
     ];

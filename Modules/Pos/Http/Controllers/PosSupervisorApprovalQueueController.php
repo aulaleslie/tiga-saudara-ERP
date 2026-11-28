@@ -40,9 +40,11 @@ class PosSupervisorApprovalQueueController extends Controller
 
     public function approve(int $id, Request $request): JsonResponse
     {
+        $settingId = $this->currentSettingId();
+
         try {
             $note = $request->input('note');
-            $result = $this->requestService->approveRequest($id, $request->user(), $note);
+            $result = $this->requestService->approveRequest($id, $request->user(), $note, $settingId);
             return response()->json($result);
         } catch (DomainException $e) {
             return response()->json(['message' => $e->getMessage()], 422);
@@ -51,12 +53,14 @@ class PosSupervisorApprovalQueueController extends Controller
 
     public function reject(int $id, Request $request): JsonResponse
     {
+        $settingId = $this->currentSettingId();
+
         $request->validate([
             'reason' => 'required|string|max:255',
         ]);
 
         try {
-            $result = $this->requestService->rejectRequest($id, $request->user(), $request->input('reason'));
+            $result = $this->requestService->rejectRequest($id, $request->user(), $request->input('reason'), $settingId);
             return response()->json($result);
         } catch (DomainException $e) {
             return response()->json(['message' => $e->getMessage()], 422);

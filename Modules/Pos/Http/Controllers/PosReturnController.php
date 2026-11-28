@@ -313,6 +313,11 @@ class PosReturnController extends Controller
     {
         abort_if(Gate::denies('pos.returns.settle'), 403);
 
+        if ($return->refundClaim()->exists()) {
+            toast('Retur POS ini harus dibayarkan melalui menu Pembayaran Retur di POS.', 'error');
+            return back();
+        }
+
         if ($return->return_option !== PosReturn::OPTION_CASH_RETURN) {
             toast('Penyelesaian tunai hanya tersedia untuk retur dengan opsi kembali uang.', 'error');
             return back();

@@ -131,6 +131,7 @@ document.addEventListener('DOMContentLoaded', function () {
                         <td class="text-end">${formatCurrency(row.opening_float)}</td>
                         <td class="text-end fw-bold ${row.expected_cash < 0 ? 'text-danger' : ''}">${formatCurrency(row.expected_cash)}<br>
                             <span class="badge bg-secondary">Setoran: ${formatCurrency(row.safe_drop_total)}</span>
+                            ${(row.return_refund_out_total > 0) ? `<br><span class="badge bg-danger mt-1">Retur Tunai: -${formatCurrency(row.return_refund_out_total)}</span>` : ''}
                         </td>
                 ` : '';
                 const varianceCol = showCash ? `

@@ -38,7 +38,7 @@ class PosApprovalRequestService
             $targetId,
             $payload
         ) {
-            PosActionApprovalRequest::query()
+            $existingRequests = PosActionApprovalRequest::query()
                 ->where('requested_by', $requester->id)
                 ->where('action_type', $actionType)
                 ->where('target_id', $targetId)
@@ -46,7 +46,13 @@ class PosApprovalRequestService
                     PosActionApprovalRequest::STATUS_PENDING,
                     PosActionApprovalRequest::STATUS_APPROVED,
                 ])
-                ->update(['status' => PosActionApprovalRequest::STATUS_CANCELLED]);
+                ->orderBy('id')
+                ->lockForUpdate()
+                ->get();
+
+            foreach ($existingRequests as $existing) {
+                $existing->update(['status' => PosActionApprovalRequest::STATUS_CANCELLED]);
+            }
 
             return PosActionApprovalRequest::create([
                 'setting_id' => $settingId,
@@ -95,37 +101,51 @@ class PosApprovalRequestService
 
     public function cancelRequest(int $requestId, User $requester): void
     {
-        $request = PosActionApprovalRequest::query()
-            ->where('id', $requestId)
-            ->where('requested_by', $requester->id)
-            ->with('token')
-            ->first();
+        \Illuminate\Support\Facades\DB::transaction(function () use ($requestId, $requester) {
+            // Lock token (if any) then request in the same order as payout execution
+            // so concurrent cancellation cannot overwrite CONSUMED status or payout context.
+            $token = \Modules\Pos\Entities\PosActionApprovalToken::query()
+                ->where('approval_request_id', $requestId)
+                ->lockForUpdate()
+                ->first();
 
-        if (! $request) {
-            throw new DomainException('Request was not found.');
-        }
+            $request = PosActionApprovalRequest::query()
+                ->where('id', $requestId)
+                ->where('requested_by', $requester->id)
+                ->lockForUpdate()
+                ->first();
 
-        if (! in_array($request->status, [
-            PosActionApprovalRequest::STATUS_PENDING,
-            PosActionApprovalRequest::STATUS_APPROVED,
-        ], true)) {
-            throw new DomainException('NOT_PENDING');
-        }
+            if (! $request) {
+                throw new DomainException('Request was not found.');
+            }
 
-        $request->update(['status' => PosActionApprovalRequest::STATUS_CANCELLED]);
+            if (! in_array($request->status, [
+                PosActionApprovalRequest::STATUS_PENDING,
+                PosActionApprovalRequest::STATUS_APPROVED,
+            ], true)) {
+                throw new DomainException('NOT_PENDING');
+            }
 
-        if (
-            $request->token
-            && $request->token->consumed_at === null
-        ) {
-            $request->token->update([
-                'consumed_at' => now(),
-                'consumed_by' => $requester->id,
-                'consumed_context' => [
-                    'action' => 'cancelled_by_requester',
-                ],
-            ]);
-        }
+            if ($token !== null && $token->consumed_at !== null) {
+                throw new DomainException('NOT_PENDING');
+            }
+
+            $request->update(['status' => PosActionApprovalRequest::STATUS_CANCELLED]);
+
+            if ($token !== null) {
+                \Modules\Pos\Entities\PosActionApprovalToken::query()
+                    ->whereKey($token->getKey())
+                    ->whereNull('consumed_at')
+                    ->update([
+                        'consumed_at' => now(),
+                        'consumed_by' => $requester->id,
+                        'consumed_context' => json_encode([
+                            'action' => 'cancelled_by_requester',
+                        ]),
+                        'updated_at' => now(),
+                    ]);
+            }
+        });
     }
 
     public function listPending(int $settingId, ?array $filters = []): LengthAwarePaginator
@@ -151,9 +171,13 @@ class PosApprovalRequestService
         return $query->latest()->paginate(15);
     }
 
-    public function approveRequest(int $requestId, User $supervisor, ?string $note = null): array
+    public function approveRequest(int $requestId, User $supervisor, ?string $note = null, ?int $settingId = null): array
     {
-        $request = PosActionApprovalRequest::query()->find($requestId);
+        $query = PosActionApprovalRequest::query()->whereKey($requestId);
+        if ($settingId !== null) {
+            $query->where('setting_id', $settingId);
+        }
+        $request = $query->first();
 
         if (! $request) {
             throw new DomainException('Request was not found.');
@@ -202,6 +226,20 @@ class PosApprovalRequestService
                 'approver_id' => $supervisor->id,
                 'approval_timestamp' => now()->toIso8601String(),
             ];
+        } elseif ($request->action_type === PosActionApprovalRequest::ACTION_RETURN_REFUND_PAYOUT && $request->request_payload) {
+            $contextSnapshot = [
+                'claim_id' => $request->request_payload['claim_id'] ?? $request->target_id,
+                'claim_version' => $request->request_payload['claim_version'] ?? null,
+                'pos_return_id' => $request->request_payload['pos_return_id'] ?? null,
+                'return_reference' => $request->request_payload['return_reference'] ?? null,
+                'receipt_number' => $request->request_payload['receipt_number'] ?? null,
+                'customer_name' => $request->request_payload['customer_name'] ?? null,
+                'amount_minor' => $request->request_payload['amount_minor'] ?? null,
+                'original_payment_methods' => $request->request_payload['original_payment_methods'] ?? [],
+                'requester_id' => $request->requested_by,
+                'approver_id' => $supervisor->id,
+                'approval_timestamp' => now()->toIso8601String(),
+            ];
         }
 
         PosSupervisorApproval::create([
@@ -227,9 +265,13 @@ class PosApprovalRequestService
         ];
     }
 
-    public function rejectRequest(int $requestId, User $supervisor, string $reason): array
+    public function rejectRequest(int $requestId, User $supervisor, string $reason, ?int $settingId = null): array
     {
-        $request = PosActionApprovalRequest::query()->find($requestId);
+        $query = PosActionApprovalRequest::query()->whereKey($requestId);
+        if ($settingId !== null) {
+            $query->where('setting_id', $settingId);
+        }
+        $request = $query->first();
 
         if (! $request) {
             throw new DomainException('Request was not found.');
@@ -283,19 +325,29 @@ class PosApprovalRequestService
 
     private function assertRequesterCanCreateRequest(User $requester, string $actionType): void
     {
-        if ($actionType !== PosActionApprovalRequest::ACTION_CHECKOUT_AS_DEBT) {
-            return;
+        if ($actionType === PosActionApprovalRequest::ACTION_CHECKOUT_AS_DEBT) {
+            if ($requester->hasRole('Super Admin')) {
+                return;
+            }
+
+            if ($requester->can('pos.checkout.debt') || $requester->can('pos.checkout.debt.request')) {
+                return;
+            }
+
+            throw new DomainException('DEBT_PERMISSION_REQUIRED');
         }
 
-        if ($requester->hasRole('Super Admin')) {
-            return;
-        }
+        if ($actionType === PosActionApprovalRequest::ACTION_RETURN_REFUND_PAYOUT) {
+            if ($requester->hasRole('Super Admin')) {
+                return;
+            }
 
-        if ($requester->can('pos.checkout.debt') || $requester->can('pos.checkout.debt.request')) {
-            return;
-        }
+            if ($requester->can('pos.returns.payout') || $requester->can('pos.returns.payout.request')) {
+                return;
+            }
 
-        throw new DomainException('DEBT_PERMISSION_REQUIRED');
+            throw new DomainException('REFUND_PAYOUT_PERMISSION_REQUIRED');
+        }
     }
 
     private function requiredPermissionForAction(string $actionType): string
@@ -314,6 +366,7 @@ class PosApprovalRequestService
             PosActionApprovalRequest::ACTION_LINE_TOTAL_OVERRIDE => 'pos.overrides.price',
             PosActionApprovalRequest::ACTION_TRANSACTION_CANCEL => 'pos.void',
             PosActionApprovalRequest::ACTION_CHECKOUT_AS_DEBT => 'pos.checkout.debt',
+            PosActionApprovalRequest::ACTION_RETURN_REFUND_PAYOUT => 'pos.returns.payout',
             default => throw new DomainException('Invalid action type.'),
         };
     }
@@ -328,6 +381,7 @@ class PosApprovalRequestService
             PosActionApprovalRequest::ACTION_LINE_TOTAL_OVERRIDE => PosSupervisorApproval::ACTION_LINE_TOTAL_OVERRIDE,
             PosActionApprovalRequest::ACTION_TRANSACTION_CANCEL => PosSupervisorApproval::ACTION_TRANSACTION_CANCEL_APPROVAL,
             PosActionApprovalRequest::ACTION_CHECKOUT_AS_DEBT => PosSupervisorApproval::ACTION_CHECKOUT_AS_DEBT_APPROVAL,
+            PosActionApprovalRequest::ACTION_RETURN_REFUND_PAYOUT => PosSupervisorApproval::ACTION_RETURN_REFUND_PAYOUT_APPROVAL,
             default => throw new DomainException('Invalid action type.'),
         };
     }

@@ -81,6 +81,7 @@
     @include('pos::sell.modals.line_total_override')
     @include('pos::sell.modals.checkout_mismatch')
     @include('pos::sell.modals.kas_bon_collection')
+    @include('pos::sell.modals.return_cash_payout')
 
 @push('page_scripts')
     <!-- Task 3.1: Include staged payment module -->

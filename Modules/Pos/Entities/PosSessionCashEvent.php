@@ -16,6 +16,8 @@ class PosSessionCashEvent extends BaseModel
 
     public const EVENT_SAFE_DROP_OUT = 'SAFE_DROP_OUT';
 
+    public const EVENT_RETURN_REFUND_OUT = 'RETURN_REFUND_OUT';
+
     public const EVENT_CHANGE_OUT = 'CHANGE_OUT';
 
     public const EVENT_CLOSE_COUNT = 'CLOSE_COUNT';

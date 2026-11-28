@@ -29,6 +29,8 @@ final class PosExpectedCashVisibility
         'kas_bon_net_cash_total',
         'kas_bon_cash_total',
         'kas_bon_non_cash_total',
+        'return_refund_out_count',
+        'return_refund_out_total',
         'cash_events',
     ];
 
@@ -63,6 +65,7 @@ final class PosExpectedCashVisibility
         'pos_kas_bon_cash_total',
         'pos_kas_bon_non_cash_total',
         'safe_drop_total',
+        'return_refund_out_total',
     ];
 
     /**

@@ -271,7 +271,7 @@
                                     @endcan
 
                                     @can('pos.returns.settle')
-                                        @if($status === 'awaiting_settlement' && $isCashReturn && ! $requiresManualCorrection)
+                                        @if($status === 'awaiting_settlement' && $isCashReturn && ! $requiresManualCorrection && ! $return->refundClaim)
                                             <form id="pos-return-settle-form-{{ $return->id }}" method="POST" action="{{ route('pos.returns.settle', $return) }}" class="d-inline me-2 mb-1">
                                                 @csrf
                                                 <button
@@ -286,8 +286,17 @@
                                                     <i class="bi bi-cash-stack"></i> Selesaikan Tunai
                                                 </button>
                                             </form>
+                                        @elseif($status === 'awaiting_settlement' && $return->hasUnpaidRefundClaim())
+                                            <a href="{{ route('pos.sell') }}" class="btn btn-outline-success btn-sm me-2 mb-1">
+                                                <i class="bi bi-cash-coin"></i> Bayar via Pembayaran Retur POS
+                                            </a>
                                         @endif
                                     @endcan
+                                    @if($return->refundPayout)
+                                        <span class="badge bg-success me-2 mb-1">
+                                            Dibayar Tunai: {{ $return->refundPayout->reference }} (Sesi #{{ $return->refundPayout->pos_session_id }})
+                                        </span>
+                                    @endif
 
                                     @can('pos.returns.dispatch')
                                         @if($status === 'awaiting_dispatch' && ! $isCashReturn && ! $requiresManualCorrection)

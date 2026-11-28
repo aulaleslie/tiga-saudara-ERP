@@ -14,7 +14,11 @@
         <span class="badge bg-primary text-uppercase">Menunggu Penerimaan</span>
         @break
     @case('awaiting settlement')
-        <span class="badge bg-info text-dark text-uppercase">Menunggu Penyelesaian</span>
+        @if($data instanceof \Modules\Pos\Entities\PosReturn && $data->hasUnpaidRefundClaim())
+            <span class="badge bg-info text-dark text-uppercase">Menunggu Pembayaran</span>
+        @else
+            <span class="badge bg-info text-dark text-uppercase">Menunggu Penyelesaian</span>
+        @endif
         @break
     @case('awaiting dispatch')
         <span class="badge bg-warning text-dark text-uppercase">Menunggu Pengiriman</span>

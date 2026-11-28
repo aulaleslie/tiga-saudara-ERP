@@ -35,6 +35,8 @@ class PosSupervisorApproval extends BaseModel
 
     public const ACTION_CHECKOUT_AS_DEBT_APPROVAL = 'CHECKOUT_AS_DEBT_APPROVAL';
 
+    public const ACTION_RETURN_REFUND_PAYOUT_APPROVAL = 'RETURN_REFUND_PAYOUT_APPROVAL';
+
     public const RESULT_APPROVED = 'APPROVED';
 
     public const RESULT_REJECTED = 'REJECTED';
