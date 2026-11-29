@@ -44,10 +44,48 @@
     </div>
 </div>
 
+<div class="modal fade" id="posReturnCashPayoutResultModal" tabindex="-1" role="dialog" aria-labelledby="posReturnCashPayoutResultTitle" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered" role="document">
+        <div class="modal-content border-0 shadow">
+            <div class="modal-header" id="pos-return-payout-result-header">
+                <h5 class="modal-title font-weight-bold" id="posReturnCashPayoutResultTitle">Pembayaran Retur Berhasil</h5>
+                <button type="button" class="close" data-dismiss="modal" aria-label="Tutup">
+                    <span aria-hidden="true">&times;</span>
+                </button>
+            </div>
+            <div class="modal-body text-center py-4">
+                <div class="text-muted mb-1">Uang retur tunai:</div>
+                <div id="pos-return-payout-result-amount" class="h1 font-weight-bold text-success mb-3">Rp0</div>
+                <p id="pos-return-payout-result-message" class="mb-3">
+                    Pembayaran telah dicatat dan kas sesi telah dikurangi.
+                </p>
+                <div class="bg-light rounded p-3 text-left small">
+                    <div class="d-flex justify-content-between py-1 border-bottom">
+                        <span class="text-muted">Referensi Retur</span>
+                        <strong id="pos-return-payout-result-return-ref">-</strong>
+                    </div>
+                    <div class="d-flex justify-content-between py-1 border-bottom">
+                        <span class="text-muted">Nomor Struk Asal</span>
+                        <strong id="pos-return-payout-result-receipt">-</strong>
+                    </div>
+                    <div class="d-flex justify-content-between py-1">
+                        <span class="text-muted">Referensi Pembayaran</span>
+                        <strong id="pos-return-payout-result-payout-ref">-</strong>
+                    </div>
+                </div>
+            </div>
+            <div class="modal-footer justify-content-center">
+                <button type="button" id="pos-return-payout-result-close-btn" class="btn btn-primary px-4" data-dismiss="modal">Tutup</button>
+            </div>
+        </div>
+    </div>
+</div>
+
 @push('page_scripts')
 <script>
 document.addEventListener('DOMContentLoaded', function () {
     const modalEl = document.getElementById('posReturnCashPayoutModal');
+    const resultModalEl = document.getElementById('posReturnCashPayoutResultModal');
     if (!modalEl) return;
 
     const tbody = document.getElementById('pos-return-payout-tbody');
@@ -57,12 +95,21 @@ document.addEventListener('DOMContentLoaded', function () {
     const paginationEl = document.getElementById('pos-return-payout-pagination');
     const csrfToken = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content') || '';
 
+    const resultHeaderEl = document.getElementById('pos-return-payout-result-header');
+    const resultTitleEl = document.getElementById('posReturnCashPayoutResultTitle');
+    const resultAmountEl = document.getElementById('pos-return-payout-result-amount');
+    const resultMessageEl = document.getElementById('pos-return-payout-result-message');
+    const resultReturnRefEl = document.getElementById('pos-return-payout-result-return-ref');
+    const resultReceiptEl = document.getElementById('pos-return-payout-result-receipt');
+    const resultPayoutRefEl = document.getElementById('pos-return-payout-result-payout-ref');
+
     const indexUrl = @json(route('pos.return-payouts.index'));
     const requestUrlTemplate = @json(route('pos.return-payouts.request-approval', ['claim' => '__CLAIM__']));
     const statusUrlTemplate = @json(route('pos.return-payouts.approval-status', ['requestId' => '__REQ__']));
     const confirmUrlTemplate = @json(route('pos.return-payouts.confirm', ['claim' => '__CLAIM__']));
 
     let currentPage = 1;
+    let listModalState = 'hidden'; // 'hidden' | 'showing' | 'shown' | 'hiding'
     let lastPermissions = { can_payout_direct: false, can_payout_request: false, requires_approval: true };
 
     const escapeHtml = (value) => String(value ?? '')
@@ -83,6 +130,88 @@ document.addEventListener('DOMContentLoaded', function () {
     const clearFeedback = () => {
         feedbackEl.classList.add('d-none');
         feedbackEl.textContent = '';
+    };
+
+    const openResultModalAfterListCloses = (responseJson, fallbackRef, fallbackReceipt) => {
+        if (!resultModalEl) return;
+
+        const payout = responseJson.payout || {};
+        const isAlreadyPaidReplay = responseJson.status === 'already_paid' || responseJson.replayed === true;
+        const authoritativeAmount = payout.amount_minor !== undefined && payout.amount_minor !== null
+            ? Number(payout.amount_minor) / 100
+            : Number(payout.amount || 0);
+
+        resultTitleEl.textContent = isAlreadyPaidReplay
+            ? 'Pembayaran Sudah Tercatat'
+            : 'Pembayaran Retur Berhasil';
+
+        if (resultHeaderEl) {
+            resultHeaderEl.className = isAlreadyPaidReplay
+                ? 'modal-header bg-warning text-dark'
+                : 'modal-header bg-success text-white';
+        }
+
+        resultAmountEl.textContent = formatRp(authoritativeAmount);
+        resultAmountEl.className = isAlreadyPaidReplay
+            ? 'h1 font-weight-bold text-warning mb-3'
+            : 'h1 font-weight-bold text-success mb-3';
+
+        resultMessageEl.textContent = isAlreadyPaidReplay
+            ? 'Pembayaran retur ini sudah tercatat sebelumnya. Jangan serahkan uang tunai lagi kepada pelanggan.'
+            : 'Pembayaran telah dicatat dan kas sesi telah dikurangi.';
+
+        resultReturnRefEl.textContent = payout.return_reference || fallbackRef || '-';
+        resultReceiptEl.textContent = payout.receipt_number || fallbackReceipt || '-';
+        resultPayoutRefEl.textContent = payout.reference || '-';
+
+        const showResult = () => {
+            if (window.jQuery && typeof window.jQuery(resultModalEl).modal === 'function') {
+                window.jQuery(resultModalEl).modal('show');
+            } else if (window.bootstrap?.Modal) {
+                window.bootstrap.Modal.getOrCreateInstance(resultModalEl).show();
+            }
+        };
+
+        // Handle all 4 Bootstrap modal lifecycle states cleanly:
+        // - hidden:  show result immediately
+        // - hiding:  wait for hidden.bs.modal, then show result
+        // - shown:   wait for hidden.bs.modal, then hide()
+        // - showing: wait for shown.bs.modal, then follow the shown path
+        if (listModalState === 'hidden') {
+            showResult();
+            return;
+        }
+
+        const onceListEvent = (eventName, handler) => {
+            if (window.jQuery && typeof window.jQuery(modalEl).modal === 'function') {
+                window.jQuery(modalEl).one(eventName, handler);
+            } else {
+                modalEl.addEventListener(eventName, handler, { once: true });
+            }
+        };
+
+        const hideListModal = () => {
+            if (window.jQuery && typeof window.jQuery(modalEl).modal === 'function') {
+                window.jQuery(modalEl).modal('hide');
+            } else if (window.bootstrap?.Modal) {
+                window.bootstrap.Modal.getOrCreateInstance(modalEl).hide();
+            } else {
+                showResult();
+            }
+        };
+
+        const hideThenShowResult = () => {
+            onceListEvent('hidden.bs.modal', showResult);
+            hideListModal();
+        };
+
+        if (listModalState === 'hiding') {
+            onceListEvent('hidden.bs.modal', showResult);
+        } else if (listModalState === 'showing') {
+            onceListEvent('shown.bs.modal', hideThenShowResult);
+        } else {
+            hideThenShowResult();
+        }
     };
 
     const renderStatusBadge = (req) => {
@@ -128,9 +257,9 @@ document.addEventListener('DOMContentLoaded', function () {
 
                 let actionHtml = '';
                 if (lastPermissions.can_payout_direct) {
-                    actionHtml = `<button type="button" class="btn btn-sm btn-success js-confirm-payout" data-claim-id="${item.claim_id}" data-amount-minor="${item.amount_minor}" data-ref="${escapeHtml(item.return_reference)}">Konfirmasi Penyerahan Tunai</button>`;
+                    actionHtml = `<button type="button" class="btn btn-sm btn-success js-confirm-payout" data-claim-id="${item.claim_id}" data-amount-minor="${item.amount_minor}" data-ref="${escapeHtml(item.return_reference)}" data-receipt="${escapeHtml(item.receipt_number || '-')}">Konfirmasi Penyerahan Tunai</button>`;
                 } else if (req && req.status === 'APPROVED' && req.token) {
-                    actionHtml = `<button type="button" class="btn btn-sm btn-success js-confirm-payout" data-claim-id="${item.claim_id}" data-amount-minor="${item.amount_minor}" data-ref="${escapeHtml(item.return_reference)}" data-token="${escapeHtml(req.token)}">Konfirmasi Penyerahan Tunai</button>`;
+                    actionHtml = `<button type="button" class="btn btn-sm btn-success js-confirm-payout" data-claim-id="${item.claim_id}" data-amount-minor="${item.amount_minor}" data-ref="${escapeHtml(item.return_reference)}" data-receipt="${escapeHtml(item.receipt_number || '-')}" data-token="${escapeHtml(req.token)}">Konfirmasi Penyerahan Tunai</button>`;
                 } else if (req && req.status === 'PENDING') {
                     actionHtml = `<button type="button" class="btn btn-sm btn-outline-primary js-check-status" data-request-id="${req.id}">Cek Status</button>`;
                 } else if (lastPermissions.can_payout_request) {
@@ -159,11 +288,20 @@ document.addEventListener('DOMContentLoaded', function () {
     };
 
     if (window.jQuery) {
-        window.jQuery(modalEl).on('shown.bs.modal', () => {
-            clearFeedback();
-            loadClaims(1);
-        });
+        window.jQuery(modalEl)
+            .on('show.bs.modal', () => { listModalState = 'showing'; })
+            .on('shown.bs.modal', () => {
+                listModalState = 'shown';
+                clearFeedback();
+                loadClaims(1);
+            })
+            .on('hide.bs.modal', () => { listModalState = 'hiding'; })
+            .on('hidden.bs.modal', () => { listModalState = 'hidden'; });
     } else {
+        modalEl.addEventListener('show.bs.modal', () => { listModalState = 'showing'; });
+        modalEl.addEventListener('shown.bs.modal', () => { listModalState = 'shown'; });
+        modalEl.addEventListener('hide.bs.modal', () => { listModalState = 'hiding'; });
+        modalEl.addEventListener('hidden.bs.modal', () => { listModalState = 'hidden'; });
         document.getElementById('pos-btn-pembayaran-retur')?.addEventListener('click', () => {
             clearFeedback();
             loadClaims(1);
@@ -227,6 +365,7 @@ document.addEventListener('DOMContentLoaded', function () {
         const confirmBtn = e.target.closest('.js-confirm-payout');
         if (confirmBtn) {
             const ref = confirmBtn.dataset.ref || '';
+            const receipt = confirmBtn.dataset.receipt || '-';
             if (!window.confirm(`Konfirmasi penyerahan uang tunai penuh untuk retur ${ref}?`)) return;
             confirmBtn.disabled = true;
             try {
@@ -243,8 +382,8 @@ document.addEventListener('DOMContentLoaded', function () {
                 });
                 const json = await res.json().catch(() => ({}));
                 if (!res.ok) throw new Error(json.message || 'Gagal memproses pembayaran retur.');
-                showFeedback(`Pembayaran retur ${ref} berhasil dicatat (${json.payout?.reference || 'OK'}).`, 'success');
-                loadClaims(currentPage);
+
+                openResultModalAfterListCloses(json, ref, receipt);
             } catch (err) {
                 showFeedback(err.message, 'danger');
                 loadClaims(currentPage);

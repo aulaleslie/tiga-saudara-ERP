@@ -103,6 +103,8 @@ class PosReturnCashPayoutWorkflowTest extends PosTransactionFeatureTestCase
         $response->assertOk()
             ->assertJsonPath('status', 'paid')
             ->assertJsonPath('replayed', false)
+            ->assertJsonPath('payout.return_reference', $posReturn->reference)
+            ->assertJsonPath('payout.receipt_number', $posReturn->receipt_number)
             ->assertJsonPath('payout.amount_minor', 20000000)
             ->assertJsonPath('payout.authorization_mode', PosReturnRefundPayout::AUTH_MODE_DIRECT)
             ->assertJsonMissingPath('expected_cash_total'); // directCashier lacks pos.sessions.viewExpectedCash
@@ -131,7 +133,11 @@ class PosReturnCashPayoutWorkflowTest extends PosTransactionFeatureTestCase
         $replay = $this->postJson(route('pos.return-payouts.confirm', $claim->id), [
             'idempotency_key' => 'idem-direct-1',
         ]);
-        $replay->assertOk()->assertJsonPath('replayed', true);
+        $replay->assertOk()
+            ->assertJsonPath('status', 'already_paid')
+            ->assertJsonPath('replayed', true)
+            ->assertJsonPath('payout.return_reference', $posReturn->reference)
+            ->assertJsonPath('payout.receipt_number', $posReturn->receipt_number);
         $this->assertSame(1, PosSessionCashEvent::where('event_type', PosSessionCashEvent::EVENT_RETURN_REFUND_OUT)->count());
 
         // Paid return cannot be cancelled or archived via ordinary mutations
@@ -332,6 +338,22 @@ class PosReturnCashPayoutWorkflowTest extends PosTransactionFeatureTestCase
         $this->assertNotNull($found);
         $this->assertNull($found['latest_approval_request']);
         $this->assertSame($session3->id, $session3->id);
+    }
+
+    public function test_payout_modal_renders_dedicated_result_modal_with_expected_copy(): void
+    {
+        $this->actingAsInSetting($this->directCashier, $this->setting);
+
+        $rendered = \Illuminate\Support\Facades\Blade::render("@include('pos::sell.modals.return_cash_payout')\n@stack('page_scripts')");
+
+        $this->assertStringContainsString('id="posReturnCashPayoutResultModal"', $rendered);
+        $this->assertStringContainsString('Pembayaran Retur Berhasil', $rendered);
+        $this->assertStringContainsString('Uang retur tunai:', $rendered);
+        $this->assertStringContainsString('Pembayaran telah dicatat dan kas sesi telah dikurangi.', $rendered);
+        $this->assertStringContainsString('Pembayaran Sudah Tercatat', $rendered);
+        $this->assertStringContainsString('Jangan serahkan uang tunai lagi kepada pelanggan.', $rendered);
+        $this->assertStringContainsString('hidden.bs.modal', $rendered);
+        $this->assertStringNotContainsString('sisa yang harus dibayar', strtolower($rendered));
     }
 
     private function seedSplitOwnerClaim(float $owner1Amount, float $owner2Amount): array

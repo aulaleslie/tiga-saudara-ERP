@@ -152,6 +152,8 @@ class PosReturnRefundPayoutController extends Controller
                     'id' => $payout->id,
                     'reference' => $payout->reference,
                     'pos_return_id' => $payout->pos_return_id,
+                    'return_reference' => $payout->metadata['return_reference'] ?? $payout->posReturn?->reference,
+                    'receipt_number' => $payout->metadata['receipt_number'] ?? $payout->posReturn?->receipt_number,
                     'amount' => (float) $payout->amount,
                     'amount_minor' => (int) $payout->amount_minor,
                     'authorization_mode' => $payout->authorization_mode,
