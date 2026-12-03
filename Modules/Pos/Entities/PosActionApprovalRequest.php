@@ -16,6 +16,9 @@ class PosActionApprovalRequest extends BaseModel
     public const STATUS_EXPIRED   = 'EXPIRED';
     public const STATUS_CONSUMED  = 'CONSUMED';
 
+    public const METHOD_QUEUE = 'QUEUE';
+    public const METHOD_OTP   = 'OTP';
+
     public const ACTION_CART_CLEAR = 'CART_CLEAR';
     public const ACTION_LINE_REMOVE = 'LINE_REMOVE';
     public const ACTION_QTY_REDUCE = 'QTY_REDUCE';
@@ -109,6 +112,7 @@ class PosActionApprovalRequest extends BaseModel
         'decided_by',
         'decided_at',
         'decision_reason',
+        'authorization_method',
     ];
 
     protected $casts = [
@@ -134,5 +138,10 @@ class PosActionApprovalRequest extends BaseModel
     public function token(): HasOne
     {
         return $this->hasOne(PosActionApprovalToken::class, 'approval_request_id');
+    }
+
+    public function effectiveAuthorizationMethod(): string
+    {
+        return $this->authorization_method ?: self::METHOD_QUEUE;
     }
 }

@@ -564,16 +564,47 @@ class PosSessionController extends Controller
         $expectedCash = (float) ($posSession->expected_cash_total ?? 0);
 
         try {
-            // Verify supervisor via OTP
-            $approvalResult = $approvalService->approveSafeDropWithOtp(
+            $approvalResult = null;
+            $result = \Illuminate\Support\Facades\DB::transaction(function () use (
+                $approvalService,
+                $safeDropService,
                 $supervisorId,
                 $otpCode,
                 $posSession,
                 $amount,
-                (int) $user->id
-            );
+                $user,
+                $settingId,
+                &$approvalResult
+            ) {
+                // Verify supervisor via OTP and reserve step atomically with safe-drop persistence
+                $approvalResult = $approvalService->approveSafeDropWithOtp(
+                    $supervisorId,
+                    $otpCode,
+                    $posSession,
+                    $amount,
+                    (int) $user->id
+                );
 
-            if (! $approvalResult['approved']) {
+                if (! $approvalResult['approved']) {
+                    return null;
+                }
+
+                // Supervisor already verified via OTP above; pass that approval through
+                // so the safe drop does not re-run the PIN-based credential check.
+                return $safeDropService->createSafeDrop(
+                    $settingId,
+                    (int) $posSession->id,
+                    (int) $user->id,
+                    $amount,
+                    null, // denominations
+                    'Pengambilan kas dari terminal POS',
+                    null, // supervisor identifier (unused for OTP flow)
+                    null, // supervisor PIN (unused for OTP flow)
+                    $approvalResult
+                );
+            });
+
+            if (! ($approvalResult['approved'] ?? false)) {
                 $reason = $approvalResult['reason'] ?? 'UNKNOWN';
 
                 \Illuminate\Support\Facades\Log::channel('single')->warning('POS Pickup: Supervisor approval rejected', [
@@ -588,6 +619,8 @@ class PosSessionController extends Controller
 
                 if ($reason === 'INVALID_SUPERVISOR') {
                     $message = 'Supervisor tidak ditemukan atau tidak aktif.';
+                } elseif ($reason === 'OTP_REUSED') {
+                    $message = 'Kode OTP sudah digunakan. Silakan tunggu kode baru dari authenticator.';
                 } elseif ($reason === 'INVALID_OTP') {
                     $message = 'Kode OTP tidak valid atau telah kadaluarsa.';
                 } elseif ($reason === 'TOTP_NOT_CONFIGURED') {
@@ -596,22 +629,8 @@ class PosSessionController extends Controller
                     $message = 'Supervisor tidak memiliki izin yang diperlukan untuk persetujuan pengambilan kas.';
                 }
 
-                return response()->json(['message' => $message], 422);
+                return response()->json(['code' => $reason, 'message' => $message], 422);
             }
-
-            // Supervisor already verified via OTP above; pass that approval through
-            // so the safe drop does not re-run the PIN-based credential check.
-            $result = $safeDropService->createSafeDrop(
-                $settingId,
-                (int) $posSession->id,
-                (int) $user->id,
-                $amount,
-                null, // denominations
-                'Pengambilan kas dari terminal POS',
-                null, // supervisor identifier (unused for OTP flow)
-                null, // supervisor PIN (unused for OTP flow)
-                $approvalResult
-            );
 
             return response()->json(
                 PosExpectedCashVisibility::projectPickupResponse([
@@ -619,6 +638,13 @@ class PosSessionController extends Controller
                     'expected_cash_after' => (float) ($result['expected_cash_after'] ?? $expectedCash - $amount),
                 ], $user)
             );
+        } catch (\Modules\Pos\Services\Exceptions\PosOtpRateLimitedException $exception) {
+            return response()->json([
+                'code' => 'OTP_RATE_LIMITED',
+                'retry_after' => $exception->retryAfterSeconds,
+                'scope' => $exception->scope,
+                'message' => "Terlalu banyak percobaan OTP gagal. Coba lagi dalam {$exception->retryAfterSeconds} detik.",
+            ], 429);
         } catch (DomainException $exception) {
             \Illuminate\Support\Facades\Log::channel('single')->warning('POS Pickup: Rejected by DomainException', [
                 'session_id' => $session,

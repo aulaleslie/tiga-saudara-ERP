@@ -255,6 +255,7 @@
             </div>
         </div>
     </div>
+    @include('pos::sell.modals.action_otp_approval')
 @endsection
 
 @push('page_scripts')
@@ -371,6 +372,32 @@
 
                             if (state === 'pending') {
                                 setStatus('Permintaan masih menunggu persetujuan supervisor.');
+                                if (window.PosActionOtpModal && typeof Swal !== 'undefined') {
+                                    const switchChoice = await Swal.fire({
+                                        title: 'Permintaan Masih Pending',
+                                        text: 'Permintaan pembatalan masih menunggu persetujuan. Ingin menyetujuinya sekarang dengan OTP Supervisor?',
+                                        icon: 'info',
+                                        showCancelButton: true,
+                                        confirmButtonText: 'Setujui dengan OTP',
+                                        cancelButtonText: 'Tetap Tunggu Antrian',
+                                    });
+                                    if (switchChoice.isConfirmed) {
+                                        window.PosActionOtpModal.open({
+                                            requestId: pendingRequestId,
+                                            actionType: 'TRANSACTION_CANCEL',
+                                            onApproved: (otpRes) => {
+                                                const token = otpRes && (otpRes.approval_token || otpRes.token);
+                                                if (token) {
+                                                    cancelButton.removeAttribute('data-approval-pending');
+                                                    cancelButton.setAttribute('data-approval-token', token);
+                                                    cancelButton.className = 'btn btn-sm btn-success';
+                                                    cancelButton.textContent = 'Lanjutkan / Batalkan';
+                                                    setStatus('Disetujui via OTP. Klik lagi untuk melanjutkan atau membuang persetujuan.');
+                                                }
+                                            },
+                                        });
+                                    }
+                                }
                                 return;
                             }
 
@@ -459,7 +486,34 @@
                                     cancelButton.removeAttribute('data-approval-token');
                                     cancelButton.className = 'btn btn-sm btn-warning';
                                     cancelButton.textContent = 'Periksa Persetujuan';
-                                    setStatus('Permintaan pembatalan dikirim. Klik lagi untuk memeriksa hasil persetujuan.');
+                                    setStatus('Permintaan pembatalan dikirim. Klik lagi untuk memeriksa hasil persetujuan atau setujui dengan OTP.');
+
+                                    if (window.PosActionOtpModal && typeof Swal !== 'undefined') {
+                                        const routeChoice = await Swal.fire({
+                                            title: 'Pilih Metode Persetujuan',
+                                            text: 'Permintaan pembatalan telah dibuat. Anda dapat menunggu Antrian Persetujuan atau langsung verifikasi dengan OTP Supervisor.',
+                                            icon: 'question',
+                                            showCancelButton: true,
+                                            confirmButtonText: 'Setujui dengan OTP',
+                                            cancelButtonText: 'Tunggu Antrian Persetujuan',
+                                        });
+                                        if (routeChoice.isConfirmed) {
+                                            window.PosActionOtpModal.open({
+                                                requestId: response.request_id,
+                                                actionType: 'TRANSACTION_CANCEL',
+                                                onApproved: (otpRes) => {
+                                                    const token = otpRes && (otpRes.approval_token || otpRes.token);
+                                                    if (token) {
+                                                        cancelButton.removeAttribute('data-approval-pending');
+                                                        cancelButton.setAttribute('data-approval-token', token);
+                                                        cancelButton.className = 'btn btn-sm btn-success';
+                                                        cancelButton.textContent = 'Lanjutkan / Batalkan';
+                                                        setStatus('Persetujuan OTP tersedia. Klik lagi untuk Lanjutkan atau Batalkan.');
+                                                    }
+                                                },
+                                            });
+                                        }
+                                    }
                                 }
                             } else {
                                 setStatus(defaultStatusMessage);

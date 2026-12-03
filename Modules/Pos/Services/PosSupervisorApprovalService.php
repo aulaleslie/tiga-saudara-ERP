@@ -3,12 +3,24 @@
 namespace Modules\Pos\Services;
 
 use App\Models\User;
-use App\Services\TwoFactorService;
+use DomainException;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Modules\Pos\Entities\PosSupervisorApproval;
+use Modules\Pos\Services\Exceptions\PosOtpRateLimitedException;
 
 class PosSupervisorApprovalService
 {
+    private readonly PosActionApprovalPolicyService $policyService;
+    private readonly PosOtpVerificationService $otpService;
+
+    public function __construct(
+        ?PosActionApprovalPolicyService $policyService = null,
+        ?PosOtpVerificationService $otpService = null
+    ) {
+        $this->policyService = $policyService ?? app(PosActionApprovalPolicyService::class);
+        $this->otpService = $otpService ?? app(PosOtpVerificationService::class);
+    }
     /**
      * @return array{
      *     approval_id:int,
@@ -269,11 +281,19 @@ class PosSupervisorApprovalService
         $actionType = PosSupervisorApproval::ACTION_SAFE_DROP_APPROVAL;
         $settingId = (int) $session->setting_id;
         $targetSessionId = (int) $session->id;
-        $requiredPermissions = ['pos.safeDrops.approve', 'pos.supervisor.approval'];
+
+        // Atomic rate-limit admission across all POS OTP routes before verifying code
+        $rateLimit = $this->otpService->reserveAttemptSlot($cashierId, $supervisorId);
+        if ($rateLimit['blocked']) {
+            throw new PosOtpRateLimitedException(
+                $rateLimit['retry_after'],
+                (string) ($rateLimit['scope'] ?? 'pair')
+            );
+        }
 
         $supervisor = User::query()->find($supervisorId);
 
-        if (! $supervisor || ! (bool) $supervisor->is_active) {
+        if (! $supervisor) {
             return $this->recordRejected(
                 $actionType,
                 $settingId,
@@ -284,64 +304,39 @@ class PosSupervisorApprovalService
             );
         }
 
-        // Super Admin can access any setting, otherwise verify setting membership
-        if (! $supervisor->hasRole('Super Admin')) {
-            $belongsToSetting = $supervisor->settings()
-                ->where('setting_id', $settingId)
-                ->exists();
-
-            if (! $belongsToSetting) {
-                return $this->recordRejected(
-                    $actionType,
-                    $settingId,
-                    $targetSessionId,
-                    $cashierId,
-                    'INVALID_SUPERVISOR',
-                    (string) $supervisorId
-                );
-            }
-        }
-
-        // Check if supervisor has TOTP enabled and confirmed
-        if (!$supervisor->two_factor_secret || !$supervisor->two_factor_confirmed_at) {
+        try {
+            $this->policyService->assertCanApproveActionWithOtp(
+                $supervisor,
+                PosActionApprovalPolicyService::ACTION_SAFE_DROP,
+                $settingId,
+                true
+            );
+        } catch (DomainException $e) {
             return $this->recordRejected(
                 $actionType,
                 $settingId,
                 $targetSessionId,
                 $cashierId,
-                'TOTP_NOT_CONFIGURED',
+                $e->getMessage(),
                 (string) $supervisorId
             );
         }
 
-        // Super Admin can do anything
-        if (! $supervisor->hasRole('Super Admin')) {
-            foreach ($requiredPermissions as $permission) {
-                if (! $supervisor->can($permission)) {
-                    return $this->recordRejected(
-                        $actionType,
-                        $settingId,
-                        $targetSessionId,
-                        $cashierId,
-                        'MISSING_PERMISSION',
-                        (string) $supervisorId
-                    );
-                }
-            }
-        }
-
-        // Verify OTP code
-        $twoFactorService = app(TwoFactorService::class);
-        if (! $twoFactorService->verifyCode($supervisor, $otpCode)) {
+        // Verify OTP code and reserve accepted step atomically within the active DB transaction
+        $verification = $this->otpService->verifyAndReserveStep($supervisor, $otpCode);
+        if (! $verification['valid']) {
             return $this->recordRejected(
                 $actionType,
                 $settingId,
                 $targetSessionId,
                 $cashierId,
-                'INVALID_OTP',
+                (string) ($verification['reason'] ?? 'INVALID_OTP'),
                 (string) $supervisorId
             );
         }
+
+        // OTP succeeded — release the reserved failure slot
+        $this->otpService->releaseAttemptSlot($cashierId, $supervisorId);
 
         $approval = PosSupervisorApproval::query()->create([
             'setting_id' => $settingId,
@@ -351,10 +346,12 @@ class PosSupervisorApprovalService
             'requested_by' => $cashierId,
             'approved_by' => $supervisor->id,
             'approval_result' => PosSupervisorApproval::RESULT_APPROVED,
+            'authorization_method' => PosSupervisorApproval::METHOD_OTP,
             'reason' => null,
             'context_snapshot' => [
                 'supervisor_id' => $supervisorId,
                 'amount' => round($amount, 2),
+                'authorization_method' => PosSupervisorApproval::METHOD_OTP,
             ],
             'occurred_at' => now(),
         ]);
@@ -364,6 +361,7 @@ class PosSupervisorApprovalService
             'approved' => true,
             'approved_by' => (int) $supervisor->id,
             'approval_result' => PosSupervisorApproval::RESULT_APPROVED,
+            'authorization_method' => PosSupervisorApproval::METHOD_OTP,
             'reason' => null,
         ];
     }

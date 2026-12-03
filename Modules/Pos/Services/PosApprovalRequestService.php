@@ -5,14 +5,27 @@ namespace Modules\Pos\Services;
 use App\Models\User;
 use DomainException;
 use Illuminate\Contracts\Pagination\LengthAwarePaginator;
+use Illuminate\Support\Facades\DB;
 use Modules\Pos\Entities\PosActionApprovalRequest;
+use Modules\Pos\Entities\PosActionApprovalToken;
 use Modules\Pos\Entities\PosSupervisorApproval;
+use Modules\Pos\Services\Exceptions\PosOtpRateLimitedException;
 
 class PosApprovalRequestService
 {
+    public const PENDING_TTL_MINUTES = 10;
+    public const TOKEN_TTL_MINUTES = 10;
+
+    private readonly PosActionApprovalPolicyService $policyService;
+    private readonly PosOtpVerificationService $otpService;
+
     public function __construct(
-        private readonly PosApprovalTokenService $tokenService
+        private readonly PosApprovalTokenService $tokenService,
+        ?PosActionApprovalPolicyService $policyService = null,
+        ?PosOtpVerificationService $otpService = null
     ) {
+        $this->policyService = $policyService ?? app(PosActionApprovalPolicyService::class);
+        $this->otpService = $otpService ?? app(PosOtpVerificationService::class);
     }
 
     public function createRequest(
@@ -24,12 +37,11 @@ class PosApprovalRequestService
         int $targetId,
         array $payload
     ): PosActionApprovalRequest {
-        $this->assertSupportedAction($actionType);
-        $this->assertRequesterCanCreateRequest($requester, $actionType);
+        $this->policyService->assertRequesterCanCreateRequest($requester, $actionType);
 
-        // Cancel any existing PENDING or APPROVED requests for the same action+target from this user
-        // This prevents stale approvals from showing in the cart when a new request is created
-        return \Illuminate\Support\Facades\DB::transaction(function () use (
+        // Cancel any existing PENDING or APPROVED requests for the same action+target from this user.
+        // Lock tokens before requests to preserve the global lock order.
+        return DB::transaction(function () use (
             $settingId,
             $sessionId,
             $requester,
@@ -38,7 +50,7 @@ class PosApprovalRequestService
             $targetId,
             $payload
         ) {
-            $existingRequests = PosActionApprovalRequest::query()
+            $existingIds = PosActionApprovalRequest::query()
                 ->where('requested_by', $requester->id)
                 ->where('action_type', $actionType)
                 ->where('target_id', $targetId)
@@ -47,11 +59,41 @@ class PosApprovalRequestService
                     PosActionApprovalRequest::STATUS_APPROVED,
                 ])
                 ->orderBy('id')
-                ->lockForUpdate()
-                ->get();
+                ->pluck('id')
+                ->all();
 
-            foreach ($existingRequests as $existing) {
-                $existing->update(['status' => PosActionApprovalRequest::STATUS_CANCELLED]);
+            if (! empty($existingIds)) {
+                PosActionApprovalToken::query()
+                    ->whereIn('approval_request_id', $existingIds)
+                    ->orderBy('id')
+                    ->lockForUpdate()
+                    ->get();
+
+                $existingRequests = PosActionApprovalRequest::query()
+                    ->whereIn('id', $existingIds)
+                    ->whereIn('status', [
+                        PosActionApprovalRequest::STATUS_PENDING,
+                        PosActionApprovalRequest::STATUS_APPROVED,
+                    ])
+                    ->orderBy('id')
+                    ->lockForUpdate()
+                    ->get();
+
+                foreach ($existingRequests as $existing) {
+                    $existing->update(['status' => PosActionApprovalRequest::STATUS_CANCELLED]);
+
+                    PosActionApprovalToken::query()
+                        ->where('approval_request_id', $existing->id)
+                        ->whereNull('consumed_at')
+                        ->update([
+                            'consumed_at' => now(),
+                            'consumed_by' => $requester->id,
+                            'consumed_context' => json_encode([
+                                'action' => 'replaced_by_new_request',
+                            ]),
+                            'updated_at' => now(),
+                        ]);
+                }
             }
 
             return PosActionApprovalRequest::create([
@@ -79,32 +121,57 @@ class PosApprovalRequestService
             throw new DomainException('Request was not found.');
         }
 
+        if ($request->status === PosActionApprovalRequest::STATUS_PENDING && $this->isPendingExpired($request)) {
+            $this->markPendingExpired($request);
+        }
+
         $tokenStr = null;
+        $expiresAt = null;
+
         if ($request->status === PosActionApprovalRequest::STATUS_APPROVED && $request->token) {
-            $tokenStr = $request->token->token_hash;
-            $expiresAt = $request->token->expires_at->toIso8601String();
+            if ($request->token->consumed_at !== null) {
+                $this->markApprovedConsumed($request);
+            } elseif ($request->token->expires_at->lte(now())) {
+                $this->markApprovedExpired($request);
+            } else {
+                $tokenStr = $request->token->token_hash;
+                $expiresAt = $request->token->expires_at->toIso8601String();
+            }
         }
 
         $normalizedState = strtolower((string) $request->status);
+        $requiresFreshRequest = in_array($request->status, [
+            PosActionApprovalRequest::STATUS_EXPIRED,
+            PosActionApprovalRequest::STATUS_REJECTED,
+            PosActionApprovalRequest::STATUS_CANCELLED,
+            PosActionApprovalRequest::STATUS_CONSUMED,
+        ], true);
 
         return [
+            'request_id' => (int) $request->id,
+            'action_type' => $request->action_type,
             'status' => $request->status,
             'state' => $normalizedState,
+            'authorization_method' => $request->decided_at ? $request->effectiveAuthorizationMethod() : null,
             'token_ready' => $tokenStr !== null,
             'can_retry_check' => $request->status === PosActionApprovalRequest::STATUS_PENDING,
+            'requires_fresh_request' => $requiresFreshRequest,
             'approval_token' => $tokenStr,
             'token' => $tokenStr,
-            'expires_at' => $expiresAt ?? null,
+            'expires_at' => $expiresAt,
             'decision_reason' => $request->decision_reason,
+            'message' => $request->status === PosActionApprovalRequest::STATUS_EXPIRED
+                ? 'Permintaan atau token persetujuan telah kedaluwarsa. Silakan ajukan permintaan baru.'
+                : null,
         ];
     }
 
     public function cancelRequest(int $requestId, User $requester): void
     {
-        \Illuminate\Support\Facades\DB::transaction(function () use ($requestId, $requester) {
+        DB::transaction(function () use ($requestId, $requester) {
             // Lock token (if any) then request in the same order as payout execution
             // so concurrent cancellation cannot overwrite CONSUMED status or payout context.
-            $token = \Modules\Pos\Entities\PosActionApprovalToken::query()
+            $token = PosActionApprovalToken::query()
                 ->where('approval_request_id', $requestId)
                 ->lockForUpdate()
                 ->first();
@@ -117,6 +184,11 @@ class PosApprovalRequestService
 
             if (! $request) {
                 throw new DomainException('Request was not found.');
+            }
+
+            if ($request->status === PosActionApprovalRequest::STATUS_PENDING && $this->isPendingExpired($request)) {
+                $this->markPendingExpired($request);
+                throw new DomainException('REQUEST_EXPIRED');
             }
 
             if (! in_array($request->status, [
@@ -133,7 +205,7 @@ class PosApprovalRequestService
             $request->update(['status' => PosActionApprovalRequest::STATUS_CANCELLED]);
 
             if ($token !== null) {
-                \Modules\Pos\Entities\PosActionApprovalToken::query()
+                PosActionApprovalToken::query()
                     ->whereKey($token->getKey())
                     ->whereNull('consumed_at')
                     ->update([
@@ -150,6 +222,16 @@ class PosApprovalRequestService
 
     public function listPending(int $settingId, ?array $filters = []): LengthAwarePaginator
     {
+        // Lazily expire stale pending requests for this setting before listing
+        PosActionApprovalRequest::query()
+            ->where('setting_id', $settingId)
+            ->where('status', PosActionApprovalRequest::STATUS_PENDING)
+            ->where('created_at', '<=', now()->subMinutes(self::PENDING_TTL_MINUTES))
+            ->update([
+                'status' => PosActionApprovalRequest::STATUS_EXPIRED,
+                'updated_at' => now(),
+            ]);
+
         $query = PosActionApprovalRequest::query()
             ->where('setting_id', $settingId)
             ->with(['requester', 'session']);
@@ -171,218 +253,445 @@ class PosApprovalRequestService
         return $query->latest()->paginate(15);
     }
 
-    public function approveRequest(int $requestId, User $supervisor, ?string $note = null, ?int $settingId = null): array
-    {
-        $query = PosActionApprovalRequest::query()->whereKey($requestId);
-        if ($settingId !== null) {
-            $query->where('setting_id', $settingId);
-        }
-        $request = $query->first();
+    public function approveRequest(
+        int $requestId,
+        User $supervisor,
+        ?string $note = null,
+        ?int $settingId = null,
+        string $authorizationMethod = PosActionApprovalRequest::METHOD_QUEUE,
+        array $extraAuditContext = []
+    ): array {
+        return DB::transaction(function () use (
+            $requestId,
+            $supervisor,
+            $note,
+            $settingId,
+            $authorizationMethod,
+            $extraAuditContext
+        ) {
+            // Lock order: token before request
+            $existingToken = PosActionApprovalToken::query()
+                ->where('approval_request_id', $requestId)
+                ->lockForUpdate()
+                ->first();
+
+            $query = PosActionApprovalRequest::query()->whereKey($requestId);
+            if ($settingId !== null) {
+                $query->where('setting_id', $settingId);
+            }
+            $request = $query->lockForUpdate()->first();
+
+            if (! $request) {
+                throw new DomainException('Request was not found.');
+            }
+
+            if ($request->status === PosActionApprovalRequest::STATUS_PENDING && $this->isPendingExpired($request)) {
+                $this->markPendingExpired($request);
+                throw new DomainException('REQUEST_EXPIRED');
+            }
+
+            if ($request->status !== PosActionApprovalRequest::STATUS_PENDING || $existingToken !== null) {
+                throw new DomainException('ALREADY_DECIDED');
+            }
+
+            $this->policyService->assertCanApproveAction(
+                $supervisor,
+                $request->action_type,
+                (int) $request->setting_id
+            );
+
+            $actionParam = $this->policyService->supervisorActionFor($request->action_type);
+            $decidedAt = now();
+
+            $affected = PosActionApprovalRequest::query()
+                ->whereKey($request->id)
+                ->where('status', PosActionApprovalRequest::STATUS_PENDING)
+                ->update([
+                    'status' => PosActionApprovalRequest::STATUS_APPROVED,
+                    'decided_by' => $supervisor->id,
+                    'decided_at' => $decidedAt,
+                    'decision_reason' => $note,
+                    'authorization_method' => $authorizationMethod,
+                    'updated_at' => $decidedAt,
+                ]);
+
+            if ($affected !== 1) {
+                throw new DomainException('ALREADY_DECIDED');
+            }
+
+            $request->refresh();
+
+            $contextSnapshot = $this->buildAuditContext($request, $supervisor, $authorizationMethod, $decidedAt, $extraAuditContext);
+
+            PosSupervisorApproval::create([
+                'setting_id' => $request->setting_id,
+                'action_type' => $actionParam,
+                'target_type' => 'pos_session',
+                'target_id' => $request->pos_session_id,
+                'requested_by' => $request->requested_by,
+                'approved_by' => $supervisor->id,
+                'approval_result' => PosSupervisorApproval::RESULT_APPROVED,
+                'authorization_method' => $authorizationMethod,
+                'reason' => $note,
+                'context_snapshot' => $contextSnapshot,
+                'occurred_at' => $decidedAt,
+            ]);
+
+            $tokenTTL = self::TOKEN_TTL_MINUTES;
+            $tokenStr = $this->tokenService->issueToken($request, $tokenTTL);
+            $tokenRecord = $request->token()->first();
+
+            return [
+                'request_id' => (int) $request->id,
+                'status' => PosActionApprovalRequest::STATUS_APPROVED,
+                'state' => 'approved',
+                'authorization_method' => $authorizationMethod,
+                'token_ttl_seconds' => $tokenTTL * 60,
+                'expires_at' => $tokenRecord?->expires_at?->toIso8601String(),
+                '_issued_token' => $tokenStr,
+            ];
+        });
+    }
+
+    /**
+     * Approve an existing pending POS action request using a supervisor's TOTP code.
+     * Scoped strictly to the owning requester, active setting, and POS session.
+     *
+     * @return array<string, mixed>
+     */
+    public function approveRequestWithOtp(
+        int $requestId,
+        User $requester,
+        int $settingId,
+        int $sessionId,
+        int $supervisorId,
+        string $otpCode
+    ): array {
+        $request = PosActionApprovalRequest::query()
+            ->where('id', $requestId)
+            ->where('requested_by', $requester->id)
+            ->where('setting_id', $settingId)
+            ->where('pos_session_id', $sessionId)
+            ->with('token')
+            ->first();
 
         if (! $request) {
             throw new DomainException('Request was not found.');
+        }
+
+        // If already approved and token is still valid, return the existing result without
+        // reserving another OTP step, issuing a new token, or extending expiry.
+        if ($request->status === PosActionApprovalRequest::STATUS_APPROVED) {
+            $status = $this->checkStatus($requestId, $requester);
+            if ($status['token_ready']) {
+                return $status;
+            }
+
+            throw new DomainException($status['status'] === PosActionApprovalRequest::STATUS_EXPIRED ? 'REQUEST_EXPIRED' : 'ALREADY_DECIDED');
+        }
+
+        if ($request->status === PosActionApprovalRequest::STATUS_PENDING && $this->isPendingExpired($request)) {
+            $this->markPendingExpired($request);
+            throw new DomainException('REQUEST_EXPIRED');
         }
 
         if ($request->status !== PosActionApprovalRequest::STATUS_PENDING) {
             throw new DomainException('ALREADY_DECIDED');
         }
 
-        $requiredPermission = $this->requiredPermissionForAction($request->action_type);
-
-        if (! $supervisor->can('pos.supervisor.approval') || ! $supervisor->can($requiredPermission)) {
-            throw new DomainException('MISSING_PERMISSION');
+        // Atomic rate-limit admission: reserve a failure slot BEFORE verifying OTP so a parallel
+        // burst cannot bypass the limit. Release the slot on success or already-decided race.
+        $rateLimit = $this->otpService->reserveAttemptSlot((int) $requester->id, $supervisorId);
+        if ($rateLimit['blocked']) {
+            throw new PosOtpRateLimitedException(
+                $rateLimit['retry_after'],
+                (string) ($rateLimit['scope'] ?? 'pair')
+            );
         }
 
-        $actionParam = $this->supervisorActionFor($request->action_type);
-
-        $request->update([
-            'status' => PosActionApprovalRequest::STATUS_APPROVED,
-            'decided_by' => $supervisor->id,
-            'decided_at' => now(),
-            'decision_reason' => $note,
-        ]);
-
-        // Build audit context snapshot
-        $contextSnapshot = [];
-        if ($request->action_type === PosActionApprovalRequest::ACTION_TOTAL_PRICE_OVERRIDE && $request->request_payload) {
-            $contextSnapshot = [
-                'source_total' => $request->request_payload['source_total'] ?? null,
-                'target_total' => $request->request_payload['target_total'] ?? null,
-                'fingerprint' => $request->request_payload['fingerprint'] ?? null,
-                'allocation' => $request->request_payload['allocation'] ?? null,
-                'reason' => $request->request_payload['reason'] ?? null,
-                'requester_id' => $request->requested_by,
-                'approver_id' => $supervisor->id,
-                'approval_timestamp' => now()->toIso8601String(),
-            ];
-        } elseif ($request->action_type === PosActionApprovalRequest::ACTION_LINE_TOTAL_OVERRIDE && $request->request_payload) {
-            $contextSnapshot = [
-                'line_id' => $request->target_id,
-                'source_total' => $request->request_payload['source_total_minor'] ?? ($request->request_payload['source_total'] ?? null),
-                'target_total' => $request->request_payload['requested_total_minor'] ?? ($request->request_payload['target_total'] ?? ($request->request_payload['line_total'] ?? null)),
-                'fingerprint' => $request->request_payload['fingerprint'] ?? null,
-                'reason' => $request->request_payload['reason'] ?? null,
-                'requester_id' => $request->requested_by,
-                'approver_id' => $supervisor->id,
-                'approval_timestamp' => now()->toIso8601String(),
-            ];
-        } elseif ($request->action_type === PosActionApprovalRequest::ACTION_RETURN_REFUND_PAYOUT && $request->request_payload) {
-            $contextSnapshot = [
-                'claim_id' => $request->request_payload['claim_id'] ?? $request->target_id,
-                'claim_version' => $request->request_payload['claim_version'] ?? null,
-                'pos_return_id' => $request->request_payload['pos_return_id'] ?? null,
-                'return_reference' => $request->request_payload['return_reference'] ?? null,
-                'receipt_number' => $request->request_payload['receipt_number'] ?? null,
-                'customer_name' => $request->request_payload['customer_name'] ?? null,
-                'amount_minor' => $request->request_payload['amount_minor'] ?? null,
-                'original_payment_methods' => $request->request_payload['original_payment_methods'] ?? [],
-                'requester_id' => $request->requested_by,
-                'approver_id' => $supervisor->id,
-                'approval_timestamp' => now()->toIso8601String(),
-            ];
+        $supervisor = User::query()->find($supervisorId);
+        if (! $supervisor) {
+            throw new DomainException('INVALID_SUPERVISOR');
         }
 
-        PosSupervisorApproval::create([
-            'setting_id' => $request->setting_id,
-            'action_type' => $actionParam,
-            'target_type' => 'pos_session',
-            'target_id' => $request->pos_session_id,
-            'requested_by' => $request->requested_by,
-            'approved_by' => $supervisor->id,
-            'approval_result' => PosSupervisorApproval::RESULT_APPROVED,
-            'reason' => $note,
-            'context_snapshot' => $contextSnapshot ?: null,
-            'occurred_at' => now(),
-        ]);
+        $this->policyService->assertCanApproveActionWithOtp($supervisor, $request->action_type, $settingId);
 
-        $tokenTTL = 10;
-        $this->tokenService->issueToken($request, $tokenTTL);
+        $otpFailureReason = null;
+        $otpVerified = false;
+        $raceAlreadyApproved = false;
+
+        try {
+            $result = DB::transaction(function () use (
+                $requestId,
+                $supervisor,
+                $settingId,
+                $otpCode,
+                &$otpFailureReason,
+                &$otpVerified,
+                &$raceAlreadyApproved
+            ) {
+                // Global lock order: supervisor OTP replay lock BEFORE token/request locks
+                $verification = $this->otpService->verifyAndReserveStep($supervisor, $otpCode);
+                if (! $verification['valid']) {
+                    $otpFailureReason = $verification['reason'] ?? 'INVALID_OTP';
+                    return null;
+                }
+
+                $otpVerified = true;
+
+                try {
+                    return $this->approveRequest(
+                        $requestId,
+                        $supervisor,
+                        null,
+                        $settingId,
+                        PosActionApprovalRequest::METHOD_OTP
+                    );
+                } catch (DomainException $e) {
+                    if ($e->getMessage() === 'ALREADY_DECIDED') {
+                        $raceAlreadyApproved = true;
+                    }
+                    // Roll back OTP step reservation by rethrowing
+                    throw $e;
+                }
+            });
+        } catch (\Throwable $e) {
+            // Release reserved attempt slot for any non-credential failure (valid OTP followed by
+            // expiry, concurrent rejection/cancellation, or persistence rollback).
+            if ($otpVerified) {
+                $this->otpService->releaseAttemptSlot((int) $requester->id, $supervisorId);
+            }
+
+            if ($raceAlreadyApproved) {
+                $status = $this->checkStatus($requestId, $requester);
+                if ($status['token_ready']) {
+                    return $status;
+                }
+            }
+            throw $e;
+        }
+
+        if ($otpFailureReason !== null) {
+            // If a concurrent duplicate submission won while we were verifying, return the
+            // existing approved result and release the attempt slot instead of reporting a failure.
+            $status = $this->checkStatus($requestId, $requester);
+            if ($status['token_ready']) {
+                $this->otpService->releaseAttemptSlot((int) $requester->id, $supervisorId);
+                return $status;
+            }
+
+            throw new DomainException($otpFailureReason);
+        }
+
+        // OTP succeeded — release the reserved failure slot
+        $this->otpService->releaseAttemptSlot((int) $requester->id, $supervisorId);
 
         return [
-            'status' => PosActionApprovalRequest::STATUS_APPROVED,
-            'state' => 'approved',
-            'token_ttl_seconds' => $tokenTTL * 60,
+            'request_id' => (int) $result['request_id'],
+            'action_type' => $request->action_type,
+            'status' => $result['status'],
+            'state' => $result['state'],
+            'authorization_method' => PosActionApprovalRequest::METHOD_OTP,
+            'token_ready' => true,
+            'can_retry_check' => false,
+            'requires_fresh_request' => false,
+            'approval_token' => $result['_issued_token'],
+            'token' => $result['_issued_token'],
+            'expires_at' => $result['expires_at'],
+            'decision_reason' => null,
+            'message' => null,
         ];
     }
 
     public function rejectRequest(int $requestId, User $supervisor, string $reason, ?int $settingId = null): array
     {
-        $query = PosActionApprovalRequest::query()->whereKey($requestId);
-        if ($settingId !== null) {
-            $query->where('setting_id', $settingId);
+        return DB::transaction(function () use ($requestId, $supervisor, $reason, $settingId) {
+            // Lock order: token before request
+            PosActionApprovalToken::query()
+                ->where('approval_request_id', $requestId)
+                ->lockForUpdate()
+                ->first();
+
+            $query = PosActionApprovalRequest::query()->whereKey($requestId);
+            if ($settingId !== null) {
+                $query->where('setting_id', $settingId);
+            }
+            $request = $query->lockForUpdate()->first();
+
+            if (! $request) {
+                throw new DomainException('Request was not found.');
+            }
+
+            if ($request->status === PosActionApprovalRequest::STATUS_PENDING && $this->isPendingExpired($request)) {
+                $this->markPendingExpired($request);
+                throw new DomainException('REQUEST_EXPIRED');
+            }
+
+            if ($request->status !== PosActionApprovalRequest::STATUS_PENDING) {
+                throw new DomainException('ALREADY_DECIDED');
+            }
+
+            if (! (bool) $supervisor->is_active || ! $this->policyService->supervisorBelongsToSetting($supervisor, (int) $request->setting_id)) {
+                throw new DomainException('INVALID_SUPERVISOR');
+            }
+
+            if (! $supervisor->hasRole('Super Admin') && ! $supervisor->can('pos.supervisor.approval')) {
+                throw new DomainException('MISSING_PERMISSION');
+            }
+
+            $actionParam = $this->policyService->supervisorActionFor($request->action_type);
+            $decidedAt = now();
+
+            $affected = PosActionApprovalRequest::query()
+                ->whereKey($request->id)
+                ->where('status', PosActionApprovalRequest::STATUS_PENDING)
+                ->update([
+                    'status' => PosActionApprovalRequest::STATUS_REJECTED,
+                    'decided_by' => $supervisor->id,
+                    'decided_at' => $decidedAt,
+                    'decision_reason' => $reason,
+                    'authorization_method' => PosActionApprovalRequest::METHOD_QUEUE,
+                    'updated_at' => $decidedAt,
+                ]);
+
+            if ($affected !== 1) {
+                throw new DomainException('ALREADY_DECIDED');
+            }
+
+            $request->refresh();
+
+            PosSupervisorApproval::create([
+                'setting_id' => $request->setting_id,
+                'action_type' => $actionParam,
+                'target_type' => 'pos_session',
+                'target_id' => $request->pos_session_id,
+                'requested_by' => $request->requested_by,
+                'approved_by' => $supervisor->id,
+                'approval_result' => PosSupervisorApproval::RESULT_REJECTED,
+                'authorization_method' => PosSupervisorApproval::METHOD_QUEUE,
+                'reason' => $reason,
+                'context_snapshot' => $this->buildAuditContext(
+                    $request,
+                    $supervisor,
+                    PosSupervisorApproval::METHOD_QUEUE,
+                    $decidedAt
+                ),
+                'occurred_at' => $decidedAt,
+            ]);
+
+            return [
+                'request_id' => (int) $request->id,
+                'status' => PosActionApprovalRequest::STATUS_REJECTED,
+                'state' => 'rejected',
+                'authorization_method' => PosActionApprovalRequest::METHOD_QUEUE,
+                'decision_reason' => $reason,
+            ];
+        });
+    }
+
+    public function isPendingExpired(PosActionApprovalRequest $request): bool
+    {
+        if ($request->status !== PosActionApprovalRequest::STATUS_PENDING || $request->created_at === null) {
+            return false;
         }
-        $request = $query->first();
 
-        if (! $request) {
-            throw new DomainException('Request was not found.');
-        }
+        return $request->created_at->copy()->addMinutes(self::PENDING_TTL_MINUTES)->lte(now());
+    }
 
-        if ($request->status !== PosActionApprovalRequest::STATUS_PENDING) {
-            throw new DomainException('ALREADY_DECIDED');
-        }
+    private function markPendingExpired(PosActionApprovalRequest $request): void
+    {
+        PosActionApprovalRequest::query()
+            ->whereKey($request->id)
+            ->where('status', PosActionApprovalRequest::STATUS_PENDING)
+            ->update([
+                'status' => PosActionApprovalRequest::STATUS_EXPIRED,
+                'updated_at' => now(),
+            ]);
 
-        if (! $supervisor->can('pos.supervisor.approval')) {
-            throw new DomainException('MISSING_PERMISSION');
-        }
+        $request->refresh();
+    }
 
-        $actionParam = $this->supervisorActionFor($request->action_type);
+    private function markApprovedExpired(PosActionApprovalRequest $request): void
+    {
+        PosActionApprovalRequest::query()
+            ->whereKey($request->id)
+            ->where('status', PosActionApprovalRequest::STATUS_APPROVED)
+            ->update([
+                'status' => PosActionApprovalRequest::STATUS_EXPIRED,
+                'updated_at' => now(),
+            ]);
 
-        $request->update([
-            'status' => PosActionApprovalRequest::STATUS_REJECTED,
-            'decided_by' => $supervisor->id,
-            'decided_at' => now(),
-            'decision_reason' => $reason,
-        ]);
+        $request->refresh();
+    }
 
-        PosSupervisorApproval::create([
-            'setting_id' => $request->setting_id,
-            'action_type' => $actionParam,
-            'target_type' => 'pos_session',
-            'target_id' => $request->pos_session_id,
-            'requested_by' => $request->requested_by,
-            'approved_by' => $supervisor->id,
-            'approval_result' => PosSupervisorApproval::RESULT_REJECTED,
-            'reason' => $reason,
-            'occurred_at' => now(),
-        ]);
+    private function markApprovedConsumed(PosActionApprovalRequest $request): void
+    {
+        PosActionApprovalRequest::query()
+            ->whereKey($request->id)
+            ->where('status', PosActionApprovalRequest::STATUS_APPROVED)
+            ->update([
+                'status' => PosActionApprovalRequest::STATUS_CONSUMED,
+                'updated_at' => now(),
+            ]);
 
-        return [
-            'status' => PosActionApprovalRequest::STATUS_REJECTED,
-            'state' => 'rejected',
-            'decision_reason' => $reason,
+        $request->refresh();
+    }
+
+    private function buildAuditContext(
+        PosActionApprovalRequest $request,
+        User $supervisor,
+        string $authorizationMethod,
+        \Illuminate\Support\Carbon $decidedAt,
+        array $extra = []
+    ): array {
+        $payload = is_array($request->request_payload) ? $request->request_payload : [];
+
+        // Strip any accidental credential keys before persisting audit evidence
+        unset($payload['otp'], $payload['otp_code'], $payload['code'], $payload['two_factor_secret'], $payload['secret']);
+        unset($extra['otp'], $extra['otp_code'], $extra['code'], $extra['two_factor_secret'], $extra['secret']);
+
+        $base = [
+            'approval_request_id' => (int) $request->id,
+            'request_action_type' => $request->action_type,
+            'target_type' => $request->target_type,
+            'target_id' => (int) $request->target_id,
+            'authorization_method' => $authorizationMethod,
+            'requester_id' => (int) $request->requested_by,
+            'approver_id' => (int) $supervisor->id,
+            'approval_timestamp' => $decidedAt->toIso8601String(),
         ];
-    }
 
-    private function assertSupportedAction(string $actionType): void
-    {
-        // Retired actions stay readable for history but must never be created.
-        if (PosActionApprovalRequest::isRetiredAction($actionType)) {
-            throw new DomainException('ACTION_RETIRED');
+        if ($request->action_type === PosActionApprovalRequest::ACTION_LINE_TOTAL_OVERRIDE && ! empty($payload)) {
+            $base = array_merge($base, [
+                'line_id' => $request->target_id,
+                'source_total' => $payload['source_total_minor'] ?? ($payload['source_total'] ?? null),
+                'target_total' => $payload['requested_total_minor'] ?? ($payload['target_total'] ?? ($payload['line_total'] ?? null)),
+                'fingerprint' => $payload['fingerprint'] ?? null,
+                'reason' => $payload['reason'] ?? null,
+            ]);
+        } elseif ($request->action_type === PosActionApprovalRequest::ACTION_LINE_UNIT_PRICE_OVERRIDE && ! empty($payload)) {
+            $base = array_merge($base, [
+                'line_id' => $request->target_id,
+                'source_unit_price' => $payload['source_unit_price_minor'] ?? ($payload['source_unit_price'] ?? null),
+                'target_unit_price' => $payload['requested_unit_price_minor'] ?? ($payload['requested_unit_price'] ?? null),
+                'fingerprint' => $payload['fingerprint'] ?? null,
+                'reason' => $payload['reason'] ?? null,
+            ]);
+        } elseif ($request->action_type === PosActionApprovalRequest::ACTION_RETURN_REFUND_PAYOUT && ! empty($payload)) {
+            $base = array_merge($base, [
+                'claim_id' => $payload['claim_id'] ?? $request->target_id,
+                'claim_version' => $payload['claim_version'] ?? null,
+                'pos_return_id' => $payload['pos_return_id'] ?? null,
+                'return_reference' => $payload['return_reference'] ?? null,
+                'receipt_number' => $payload['receipt_number'] ?? null,
+                'customer_name' => $payload['customer_name'] ?? null,
+                'amount_minor' => $payload['amount_minor'] ?? null,
+                'original_payment_methods' => $payload['original_payment_methods'] ?? [],
+            ]);
+        } elseif (! empty($payload)) {
+            $base['request_payload'] = $payload;
         }
 
-        $this->requiredPermissionForAction($actionType);
-    }
-
-    private function assertRequesterCanCreateRequest(User $requester, string $actionType): void
-    {
-        if ($actionType === PosActionApprovalRequest::ACTION_CHECKOUT_AS_DEBT) {
-            if ($requester->hasRole('Super Admin')) {
-                return;
-            }
-
-            if ($requester->can('pos.checkout.debt') || $requester->can('pos.checkout.debt.request')) {
-                return;
-            }
-
-            throw new DomainException('DEBT_PERMISSION_REQUIRED');
-        }
-
-        if ($actionType === PosActionApprovalRequest::ACTION_RETURN_REFUND_PAYOUT) {
-            if ($requester->hasRole('Super Admin')) {
-                return;
-            }
-
-            if ($requester->can('pos.returns.payout') || $requester->can('pos.returns.payout.request')) {
-                return;
-            }
-
-            throw new DomainException('REFUND_PAYOUT_PERMISSION_REQUIRED');
-        }
-    }
-
-    private function requiredPermissionForAction(string $actionType): string
-    {
-        if (PosActionApprovalRequest::isRetiredAction($actionType)) {
-            throw new DomainException('ACTION_RETIRED');
-        }
-
-        return match ($actionType) {
-            PosActionApprovalRequest::ACTION_CART_CLEAR => 'pos.cart.clear',
-            PosActionApprovalRequest::ACTION_LINE_REMOVE => 'pos.cart.line.remove',
-            PosActionApprovalRequest::ACTION_QTY_REDUCE => 'pos.cart.line.reduce',
-            // Both active row overrides share one direct permission: each sets
-            // one row's price authority, so they carry identical monetary risk.
-            PosActionApprovalRequest::ACTION_LINE_UNIT_PRICE_OVERRIDE => 'pos.overrides.price',
-            PosActionApprovalRequest::ACTION_LINE_TOTAL_OVERRIDE => 'pos.overrides.price',
-            PosActionApprovalRequest::ACTION_TRANSACTION_CANCEL => 'pos.void',
-            PosActionApprovalRequest::ACTION_CHECKOUT_AS_DEBT => 'pos.checkout.debt',
-            PosActionApprovalRequest::ACTION_RETURN_REFUND_PAYOUT => 'pos.returns.payout',
-            default => throw new DomainException('Invalid action type.'),
-        };
-    }
-
-    private function supervisorActionFor(string $actionType): string
-    {
-        return match ($actionType) {
-            PosActionApprovalRequest::ACTION_CART_CLEAR => PosSupervisorApproval::ACTION_CART_CLEAR_APPROVAL,
-            PosActionApprovalRequest::ACTION_LINE_REMOVE => PosSupervisorApproval::ACTION_LINE_REMOVE_APPROVAL,
-            PosActionApprovalRequest::ACTION_QTY_REDUCE => PosSupervisorApproval::ACTION_QTY_REDUCE_APPROVAL,
-            PosActionApprovalRequest::ACTION_LINE_UNIT_PRICE_OVERRIDE => PosSupervisorApproval::ACTION_LINE_UNIT_PRICE_OVERRIDE,
-            PosActionApprovalRequest::ACTION_LINE_TOTAL_OVERRIDE => PosSupervisorApproval::ACTION_LINE_TOTAL_OVERRIDE,
-            PosActionApprovalRequest::ACTION_TRANSACTION_CANCEL => PosSupervisorApproval::ACTION_TRANSACTION_CANCEL_APPROVAL,
-            PosActionApprovalRequest::ACTION_CHECKOUT_AS_DEBT => PosSupervisorApproval::ACTION_CHECKOUT_AS_DEBT_APPROVAL,
-            PosActionApprovalRequest::ACTION_RETURN_REFUND_PAYOUT => PosSupervisorApproval::ACTION_RETURN_REFUND_PAYOUT_APPROVAL,
-            default => throw new DomainException('Invalid action type.'),
-        };
+        return array_merge($base, $extra);
     }
 }

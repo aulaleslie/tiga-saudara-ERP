@@ -7,6 +7,7 @@ use DomainException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Modules\Pos\Entities\PosSession;
+use Modules\Pos\Services\Exceptions\PosOtpRateLimitedException;
 use Modules\Pos\Services\PosApprovalRequestService;
 use Modules\Pos\Services\PosCartService;
 
@@ -97,6 +98,15 @@ class PosCartApprovalController extends Controller
                 return response()->json(['message' => $e->getMessage()], 422);
             }
         } else {
+            if ($actionType === \Modules\Pos\Entities\PosActionApprovalRequest::ACTION_QTY_REDUCE) {
+                $lineId = (int) $request->input('target_id');
+                $cart = app(\Modules\Pos\Services\PosCartSessionStore::class)->getCart($settingId, $sessionId);
+                $line = $cart['lines'][$lineId] ?? null;
+                if ($line !== null) {
+                    $payload['from_qty'] = (int) ($line['qty'] ?? 0);
+                }
+            }
+
             if ($reason !== null) {
                 $payload['reason'] = $reason;
             }
@@ -151,6 +161,61 @@ class PosCartApprovalController extends Controller
             return response()->json(['message' => 'Layanan telah dibatalkan']);
         } catch (DomainException $e) {
             return response()->json(['message' => $e->getMessage()], 422);
+        }
+    }
+
+    public function approveWithOtp(int $id, Request $request): JsonResponse
+    {
+        $validated = $request->validate([
+            'supervisor_id' => ['required', 'integer'],
+            'otp_code' => ['required', 'string', 'max:20'],
+        ]);
+
+        $settingId = $this->currentSettingId();
+        $sessionId = $this->activeSessionId($request);
+
+        try {
+            $result = $this->requestService->approveRequestWithOtp(
+                $id,
+                $request->user(),
+                $settingId,
+                $sessionId,
+                (int) $validated['supervisor_id'],
+                (string) $validated['otp_code']
+            );
+
+            return response()->json($result);
+        } catch (PosOtpRateLimitedException $e) {
+            return response()->json([
+                'code' => 'OTP_RATE_LIMITED',
+                'retry_after' => $e->retryAfterSeconds,
+                'scope' => $e->scope,
+                'message' => "Terlalu banyak percobaan OTP gagal. Coba lagi dalam {$e->retryAfterSeconds} detik atau gunakan antrian persetujuan.",
+            ], 429);
+        } catch (DomainException $e) {
+            $code = $e->getMessage();
+
+            if ($code === 'Request was not found.') {
+                return response()->json([
+                    'code' => 'REQUEST_NOT_FOUND',
+                    'message' => 'Permintaan persetujuan tidak ditemukan.',
+                ], 404);
+            }
+
+            $messages = [
+                'REQUEST_EXPIRED' => 'Permintaan persetujuan telah kedaluwarsa. Silakan ajukan permintaan baru.',
+                'ALREADY_DECIDED' => 'Permintaan persetujuan sudah diproses sebelumnya.',
+                'OTP_REUSED' => 'Kode OTP ini sudah digunakan. Silakan tunggu kode baru dari authenticator atau gunakan antrian persetujuan.',
+                'INVALID_OTP' => 'Kode OTP tidak valid. Periksa kembali kode atau gunakan antrian persetujuan.',
+                'INVALID_SUPERVISOR' => 'Supervisor tidak aktif atau tidak terdaftar pada toko ini.',
+                'MISSING_PERMISSION' => 'Supervisor tidak memiliki izin untuk menyetujui tindakan ini.',
+                'TOTP_NOT_CONFIGURED' => 'Supervisor belum mengaktifkan authenticator OTP.',
+            ];
+
+            return response()->json([
+                'code' => $code,
+                'message' => $messages[$code] ?? $code,
+            ], 422);
         }
     }
 

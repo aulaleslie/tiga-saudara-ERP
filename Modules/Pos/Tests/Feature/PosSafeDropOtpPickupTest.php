@@ -66,6 +66,7 @@ class PosSafeDropOtpPickupTest extends TestCase
             'default_currency_position' => 'prefix',
             'notification_email' => 'notify@example.com',
             'footer_text' => 'Test',
+            'pos_enabled' => true,
         ]);
     }
 
@@ -92,9 +93,11 @@ class PosSafeDropOtpPickupTest extends TestCase
             'setting_id' => (int) $setting->id,
             'terminal_id' => (int) $terminal->id,
             'opened_by' => (int) $cashier->id,
+            'cashier_user_id' => (int) $cashier->id,
             'status' => 'open',
             'opened_at' => now(),
             'expected_cash_total' => $expectedCash,
+            'active_marker' => 1,
         ]);
     }
 
@@ -139,14 +142,18 @@ class PosSafeDropOtpPickupTest extends TestCase
     {
         $setting = $this->createSetting('Test Setting');
         $terminal = $this->createTerminal($setting, 'Terminal 1');
-        $cashier = $this->actingAs($this->createCashier($setting, 'Cashier', 'cashier@example.com'));
+        $cashier = $this->createCashier($setting, 'Cashier', 'cashier@example.com');
+        $this->actingAs($cashier);
         $supervisor = $this->createSupervisorWithTotp($setting, 'Supervisor', 'supervisor@example.com');
         $session = $this->createPosSession($setting, $terminal, $cashier, 500000);
 
         session(['setting_id' => $setting->id]);
 
         // Get a valid OTP code
-        $validOtp = app(TwoFactorService::class)->google2fa->getCurrentOtp($supervisor->two_factor_secret);
+        $validOtp = (new \PragmaRX\Google2FA\Google2FA())->oathTotp(
+            (string) $supervisor->two_factor_secret,
+            (int) floor(now()->timestamp / 30)
+        );
 
         $response = $this->postJson(route('pos.sessions.pickup', $session->id), [
             'amount' => 100000,
@@ -162,7 +169,8 @@ class PosSafeDropOtpPickupTest extends TestCase
     {
         $setting = $this->createSetting('Test Setting');
         $terminal = $this->createTerminal($setting, 'Terminal 1');
-        $cashier = $this->actingAs($this->createCashier($setting, 'Cashier', 'cashier@example.com'));
+        $cashier = $this->createCashier($setting, 'Cashier', 'cashier@example.com');
+        $this->actingAs($cashier);
         $supervisor = $this->createSupervisorWithTotp($setting, 'Supervisor', 'supervisor@example.com');
         $session = $this->createPosSession($setting, $terminal, $cashier, 500000);
 
@@ -182,7 +190,8 @@ class PosSafeDropOtpPickupTest extends TestCase
     {
         $setting = $this->createSetting('Test Setting');
         $terminal = $this->createTerminal($setting, 'Terminal 1');
-        $cashier = $this->actingAs($this->createCashier($setting, 'Cashier', 'cashier@example.com'));
+        $cashier = $this->createCashier($setting, 'Cashier', 'cashier@example.com');
+        $this->actingAs($cashier);
         
         // Create supervisor without TOTP
         $supervisor = User::create([
@@ -214,7 +223,8 @@ class PosSafeDropOtpPickupTest extends TestCase
     {
         $setting = $this->createSetting('Test Setting');
         $terminal = $this->createTerminal($setting, 'Terminal 1');
-        $cashier = $this->actingAs($this->createCashier($setting, 'Cashier', 'cashier@example.com'));
+        $cashier = $this->createCashier($setting, 'Cashier', 'cashier@example.com');
+        $this->actingAs($cashier);
         $session = $this->createPosSession($setting, $terminal, $cashier, 500000);
 
         session(['setting_id' => $setting->id]);
@@ -229,25 +239,131 @@ class PosSafeDropOtpPickupTest extends TestCase
         $response->assertJsonPath('message', 'Supervisor tidak ditemukan atau tidak aktif.');
     }
 
-    public function test_amount_exceeding_expected_cash_returns_422()
+    public function test_non_positive_amount_returns_422()
     {
         $setting = $this->createSetting('Test Setting');
         $terminal = $this->createTerminal($setting, 'Terminal 1');
-        $cashier = $this->actingAs($this->createCashier($setting, 'Cashier', 'cashier@example.com'));
+        $cashier = $this->createCashier($setting, 'Cashier', 'cashier@example.com');
+        $this->actingAs($cashier);
         $supervisor = $this->createSupervisorWithTotp($setting, 'Supervisor', 'supervisor@example.com');
         $session = $this->createPosSession($setting, $terminal, $cashier, 100000); // Only 100k expected
 
         session(['setting_id' => $setting->id]);
 
-        $validOtp = app(TwoFactorService::class)->google2fa->getCurrentOtp($supervisor->two_factor_secret);
+        $validOtp = (new \PragmaRX\Google2FA\Google2FA())->oathTotp(
+            (string) $supervisor->two_factor_secret,
+            (int) floor(now()->timestamp / 30)
+        );
 
         $response = $this->postJson(route('pos.sessions.pickup', $session->id), [
-            'amount' => 500000, // Try to withdraw 500k
+            'amount' => 0,
             'supervisor_id' => $supervisor->id,
             'otp_code' => $validOtp,
         ]);
 
         $response->assertStatus(422);
-        $response->assertJsonPath('message', 'Jumlah pengambilan tidak boleh melebihi ekspektasi kas.');
+    }
+
+    public function test_cross_action_otp_reuse_rejected_and_fresh_code_succeeds()
+    {
+        \Illuminate\Support\Carbon::setTestNow(\Illuminate\Support\Carbon::create(2026, 12, 2, 14, 0, 0));
+        \Illuminate\Support\Facades\Cache::flush();
+
+        \Spatie\Permission\Models\Permission::findOrCreate('pos.cart.clear', 'web');
+        $setting = $this->createSetting('Cross Action Store');
+        $terminal = $this->createTerminal($setting, 'T-CROSS');
+        $cashier = $this->createCashier($setting, 'Cashier Cross', 'cashier.cross@example.com');
+        $supervisor = $this->createSupervisorWithTotp($setting, 'Supervisor Cross', 'sup.cross@example.com');
+        $supervisor->givePermissionTo('pos.cart.clear');
+        $session = $this->createPosSession($setting, $terminal, $cashier, 500000);
+
+        $this->actingAs($cashier);
+        session(['setting_id' => $setting->id]);
+
+        $actionRequest = \Modules\Pos\Entities\PosActionApprovalRequest::create([
+            'setting_id' => $setting->id,
+            'pos_session_id' => $session->id,
+            'action_type' => \Modules\Pos\Entities\PosActionApprovalRequest::ACTION_CART_CLEAR,
+            'target_type' => 'pos_session',
+            'target_id' => $session->id,
+            'request_payload' => ['reason' => 'Reset cart'],
+            'requested_by' => $cashier->id,
+            'status' => \Modules\Pos\Entities\PosActionApprovalRequest::STATUS_PENDING,
+        ]);
+
+        $g2fa = new \PragmaRX\Google2FA\Google2FA();
+        $otp = $g2fa->oathTotp((string) $supervisor->two_factor_secret, (int) floor(now()->timestamp / 30));
+
+        // 1. Use OTP for CART_CLEAR approval -> succeeds
+        $this->postJson(route('pos.sell.approval-requests.approve-otp', ['id' => $actionRequest->id]), [
+            'supervisor_id' => $supervisor->id,
+            'otp_code' => $otp,
+        ])->assertOk();
+
+        // 2. Reuse the exact same OTP for cash pickup -> rejected as OTP_REUSED
+        $this->postJson(route('pos.sessions.pickup', $session->id), [
+            'amount' => 100000,
+            'supervisor_id' => $supervisor->id,
+            'otp_code' => $otp,
+        ])->assertStatus(422)
+            ->assertJsonPath('code', 'OTP_REUSED');
+
+        // 3. Advance 30s -> fresh OTP succeeds for cash pickup
+        \Illuminate\Support\Carbon::setTestNow(\Illuminate\Support\Carbon::create(2026, 12, 2, 14, 0, 35));
+        $freshOtp = $g2fa->oathTotp((string) $supervisor->two_factor_secret, (int) floor(now()->timestamp / 30));
+
+        $this->postJson(route('pos.sessions.pickup', $session->id), [
+            'amount' => 100000,
+            'supervisor_id' => $supervisor->id,
+            'otp_code' => $freshOtp,
+        ])->assertOk();
+
+        \Illuminate\Support\Carbon::setTestNow();
+    }
+
+    public function test_pickup_failure_rolls_back_approval_and_redacts_otp_in_middleware_log()
+    {
+        \Illuminate\Support\Carbon::setTestNow(\Illuminate\Support\Carbon::create(2026, 12, 2, 14, 10, 0));
+        \Illuminate\Support\Facades\Cache::flush();
+
+        $setting = $this->createSetting('Rollback Store');
+        $terminal = $this->createTerminal($setting, 'T-ROLL');
+        $cashier = $this->createCashier($setting, 'Cashier Roll', 'cashier.roll@example.com');
+        $supervisor = $this->createSupervisorWithTotp($setting, 'Supervisor Roll', 'sup.roll@example.com');
+        $session = $this->createPosSession($setting, $terminal, $cashier, 500000);
+        // Remove terminal policy so safe-drop business validation fails inside the transaction
+        PosTerminalPolicy::where('terminal_id', $terminal->id)->delete();
+
+        $this->actingAs($cashier);
+        session(['setting_id' => $setting->id]);
+
+        $g2fa = new \PragmaRX\Google2FA\Google2FA();
+        $otp = $g2fa->oathTotp((string) $supervisor->two_factor_secret, (int) floor(now()->timestamp / 30));
+
+        $loggedContexts = [];
+        \Illuminate\Support\Facades\Log::shouldReceive('channel')
+            ->with('single')
+            ->andReturnSelf();
+        \Illuminate\Support\Facades\Log::shouldReceive('info')
+            ->andReturnUsing(function ($message, $context = []) use (&$loggedContexts) {
+                $loggedContexts[] = $context;
+            });
+        \Illuminate\Support\Facades\Log::shouldReceive('warning')->andReturnNull();
+        \Illuminate\Support\Facades\Log::shouldReceive('error')->andReturnNull();
+
+        $this->postJson(route('pos.sessions.pickup', $session->id), [
+            'amount' => 100000,
+            'supervisor_id' => $supervisor->id,
+            'otp_code' => $otp,
+        ])->assertStatus(403);
+
+        // No orphan APPROVED audit record was committed
+        $this->assertSame(0, \Modules\Pos\Entities\PosSupervisorApproval::where('approval_result', 'APPROVED')->count());
+
+        // Middleware log must NOT contain the submitted OTP code
+        $this->assertNotEmpty($loggedContexts);
+        $this->assertStringNotContainsString($otp, json_encode($loggedContexts));
+
+        \Illuminate\Support\Carbon::setTestNow();
     }
 }

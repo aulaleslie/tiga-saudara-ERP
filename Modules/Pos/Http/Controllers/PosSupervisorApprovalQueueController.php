@@ -45,6 +45,7 @@ class PosSupervisorApprovalQueueController extends Controller
         try {
             $note = $request->input('note');
             $result = $this->requestService->approveRequest($id, $request->user(), $note, $settingId);
+            unset($result['_issued_token']);
             return response()->json($result);
         } catch (DomainException $e) {
             return response()->json(['message' => $e->getMessage()], 422);

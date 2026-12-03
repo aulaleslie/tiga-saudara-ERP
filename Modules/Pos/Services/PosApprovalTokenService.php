@@ -2,6 +2,7 @@
 
 namespace Modules\Pos\Services;
 
+use App\Models\User;
 use DomainException;
 use Illuminate\Support\Str;
 use Modules\Pos\Entities\PosActionApprovalRequest;
@@ -9,6 +10,12 @@ use Modules\Pos\Entities\PosActionApprovalToken;
 
 class PosApprovalTokenService
 {
+    private readonly PosActionApprovalPolicyService $policyService;
+
+    public function __construct(?PosActionApprovalPolicyService $policyService = null)
+    {
+        $this->policyService = $policyService ?? app(PosActionApprovalPolicyService::class);
+    }
     public function issueToken(PosActionApprovalRequest $request, int $ttlMinutes = 10): string
     {
         $token = Str::random(32);
@@ -37,13 +44,22 @@ class PosApprovalTokenService
             throw new DomainException('TOKEN_ALREADY_USED');
         }
 
-        if ($approvalToken->expires_at->isPast()) {
+        if ($approvalToken->expires_at->lte(now())) {
             $approvalToken->approvalRequest->update(['status' => PosActionApprovalRequest::STATUS_EXPIRED]);
             throw new DomainException('TOKEN_INVALID_OR_EXPIRED');
         }
 
         $request = $approvalToken->approvalRequest;
         if (! $request || $request->status !== PosActionApprovalRequest::STATUS_APPROVED) {
+            throw new DomainException('TOKEN_INVALID_OR_EXPIRED');
+        }
+
+        // Unconditional requester ownership check
+        if ((int) $request->requested_by !== $actingUserId) {
+            throw new DomainException('TOKEN_INVALID_OR_EXPIRED');
+        }
+
+        if (isset($expected['setting_id']) && (int) $request->setting_id !== (int) $expected['setting_id']) {
             throw new DomainException('TOKEN_INVALID_OR_EXPIRED');
         }
 
@@ -65,6 +81,14 @@ class PosApprovalTokenService
 
         if (isset($expected['target_id']) && (int) $request->target_id !== (int) $expected['target_id']) {
             throw new DomainException('TOKEN_INVALID_OR_EXPIRED');
+        }
+
+        // Recheck approver activity, store membership, and action permissions at execution
+        if ($request->decided_by !== null) {
+            $approver = User::query()->find($request->decided_by);
+            if (! $approver || ! $this->policyService->canApproveAction($approver, $request->action_type, (int) $request->setting_id)) {
+                throw new DomainException('APPROVER_AUTHORITY_REVOKED');
+            }
         }
 
         return $approvalToken;

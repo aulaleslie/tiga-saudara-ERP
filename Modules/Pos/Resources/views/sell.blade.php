@@ -82,6 +82,7 @@
     @include('pos::sell.modals.checkout_mismatch')
     @include('pos::sell.modals.kas_bon_collection')
     @include('pos::sell.modals.return_cash_payout')
+    @include('pos::sell.modals.action_otp_approval')
 
 @push('page_scripts')
     <!-- Task 3.1: Include staged payment module -->
@@ -927,19 +928,29 @@
                                 btn.classList.add('border-warning');
                                 setCartStatus('Permintaan dikirim. Ulangi aksi untuk memeriksa status persetujuan.', 'text-warning');
                             }
-                            // Render cart with snapshot to update approval state
                             if (res.cart_snapshot) {
-                                console.log('[requestApproval] Calling renderCart with snapshot');
-                                console.log('[requestApproval] Snapshot lines:', res.cart_snapshot.lines);
-                                res.cart_snapshot.lines.forEach((line, idx) => {
-                                    console.log(`[requestApproval] Line ${idx} (line_id=${line.line_id}):`, JSON.stringify({
-                                        product_name: line.product_name,
-                                        pending_approvals: line.pending_approvals
-                                    }));
-                                });
                                 renderCart(res.cart_snapshot);
-                            } else {
-                                console.log('[requestApproval] WARNING: No cart_snapshot in response!');
+                            }
+
+                            // Offer immediate OTP approval option while keeping the same request ID in queue
+                            if (window.PosActionOtpModal && typeof Swal !== 'undefined') {
+                                const routeChoice = await Swal.fire({
+                                    title: 'Pilih Metode Persetujuan',
+                                    text: 'Permintaan telah dibuat. Anda dapat menunggu Antrian Persetujuan atau langsung verifikasi dengan OTP Supervisor.',
+                                    icon: 'question',
+                                    showCancelButton: true,
+                                    confirmButtonText: 'Setujui dengan OTP',
+                                    cancelButtonText: 'Tunggu Antrian Persetujuan',
+                                });
+                                if (routeChoice.isConfirmed) {
+                                    window.PosActionOtpModal.open({
+                                        requestId: res.request_id,
+                                        actionType: actionType,
+                                        onApproved: (otpRes) => {
+                                            this.applyApprovedState(btn, res.request_id, otpRes, actionType);
+                                        },
+                                    });
+                                }
                             }
                         } else {
                             console.log('[requestApproval] No request_id in response:', res);
@@ -950,6 +961,57 @@
                     }
                 },
 
+                async applyApprovedState(btn, requestId, res, explicitActionType = '') {
+                    const token = res && (res.approval_token || res.token);
+                    if (!token) {
+                        return;
+                    }
+
+                    const actionType = String(explicitActionType || (res && res.action_type) || '').toUpperCase();
+                    const isRowAction = ['QTY_REDUCE', 'LINE_UNIT_PRICE_OVERRIDE', 'LINE_TOTAL_OVERRIDE', 'LINE_REMOVE'].includes(actionType);
+
+                    // Refresh the authoritative cart snapshot so row-level approval controls
+                    // (QTY_REDUCE, LINE_UNIT_PRICE_OVERRIDE, LINE_TOTAL_OVERRIDE, LINE_REMOVE)
+                    // receive their server-rendered data-approved-qty / data-approved-value / token.
+                    let cartRefreshed = false;
+                    try {
+                        const cartRes = await jsonRequest('/pos/sell/cart', 'GET');
+                        const snapshot = cartRes && (cartRes.cart_snapshot || cartRes);
+                        if (snapshot && Array.isArray(snapshot.lines)) {
+                            renderCart(snapshot);
+                            cartRefreshed = true;
+                        }
+                    } catch (e) {
+                        cartRefreshed = false;
+                    }
+
+                    if (isRowAction && !cartRefreshed) {
+                        setCartStatus('Persetujuan berhasil, tetapi gagal memuat ulang data keranjang. Klik "Periksa Persetujuan" untuk mencoba lagi.', 'text-warning');
+                        return;
+                    }
+
+                    const liveBtn = (btn && btn.isConnected)
+                        ? btn
+                        : document.querySelector(`[data-approval-pending="${requestId}"], [data-approval-request-id="${requestId}"]`);
+
+                    if (liveBtn) {
+                        liveBtn.removeAttribute('data-approval-pending');
+                        liveBtn.setAttribute('data-approval-token', token);
+                        if (liveBtn.tagName === 'BUTTON') {
+                            liveBtn.textContent = 'Lanjutkan / Batalkan';
+                            liveBtn.classList.remove('btn-warning', 'btn-danger', 'btn-outline-danger');
+                            liveBtn.classList.add('btn-success');
+                            setCartStatus('Permintaan disetujui. Klik tombol untuk Lanjutkan atau Batalkan.', 'text-success');
+                        } else {
+                            liveBtn.classList.remove('border-warning');
+                            liveBtn.classList.add('border-success');
+                            setCartStatus('Permintaan disetujui. Ulangi aksi untuk Lanjutkan atau Batalkan.', 'text-success');
+                        }
+                    } else {
+                        setCartStatus('Permintaan disetujui. Klik tombol untuk Lanjutkan atau Batalkan.', 'text-success');
+                    }
+                },
+
                 async checkApproval(btn, originalText, requestId) {
                     try {
                         const res = await jsonRequest('/pos/sell/approval-requests/' + requestId, 'GET');
@@ -957,24 +1019,31 @@
                         const decisionReason = String(res.decision_reason || '').trim();
 
                         if (state === 'pending') {
-                            setCartStatus('Status masih pending. Anda dapat klik lagi untuk cek ulang.', 'text-warning');
+                            setCartStatus('Status masih pending. Anda dapat cek ulang atau setujui dengan OTP.', 'text-warning');
+                            if (window.PosActionOtpModal && res.action_type && typeof Swal !== 'undefined') {
+                                const switchChoice = await Swal.fire({
+                                    title: 'Permintaan Masih Pending',
+                                    text: 'Permintaan ini masih menunggu persetujuan supervisor. Ingin menyetujuinya sekarang dengan OTP Supervisor?',
+                                    icon: 'info',
+                                    showCancelButton: true,
+                                    confirmButtonText: 'Setujui dengan OTP',
+                                    cancelButtonText: 'Tetap Tunggu Antrian',
+                                });
+                                if (switchChoice.isConfirmed) {
+                                    window.PosActionOtpModal.open({
+                                        requestId: requestId,
+                                        actionType: res.action_type,
+                                        onApproved: (otpRes) => {
+                                            this.applyApprovedState(btn, requestId, otpRes, res.action_type);
+                                        },
+                                    });
+                                }
+                            }
                             return;
                         }
 
                         if (state === 'approved' && (res.approval_token || res.token)) {
-                            const token = res.approval_token || res.token;
-                            btn.removeAttribute('data-approval-pending');
-                            btn.setAttribute('data-approval-token', token);
-                            if (btn.tagName === 'BUTTON') {
-                                btn.textContent = 'Lanjutkan / Batalkan';
-                                btn.classList.remove('btn-warning', 'btn-danger', 'btn-outline-danger');
-                                btn.classList.add('btn-success');
-                                setCartStatus('Permintaan disetujui. Klik tombol untuk Lanjutkan atau Batalkan.', 'text-success');
-                            } else {
-                                btn.classList.remove('border-warning');
-                                btn.classList.add('border-success');
-                                setCartStatus('Permintaan disetujui. Ulangi aksi untuk Lanjutkan atau Batalkan.', 'text-success');
-                            }
+                            this.applyApprovedState(btn, requestId, res, res.action_type);
                             return;
                         }
 

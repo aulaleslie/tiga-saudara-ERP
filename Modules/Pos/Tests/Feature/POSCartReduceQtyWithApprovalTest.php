@@ -755,4 +755,70 @@ class POSCartReduceQtyWithApprovalTest extends TestCase
         $this->assertNotEquals($qtyRequestId, $priceRequestId,
             'QTY_REDUCE and PRICE_OVERRIDE must be distinct approval requests');
     }
+
+    public function test_qty_reduction_rejects_mismatched_approved_qty_and_source_drift_without_consuming_token(): void
+    {
+        $setting = $this->createSetting('BIZ POS QTY BINDING', true);
+        [$cashier, $location, $session] = $this->createCashierAndOpenSession($setting, 'QTY BIND TEST', []);
+
+        $supervisor = $this->createUserForSetting(
+            $setting,
+            'QTY BIND SUPERVISOR',
+            ['pos.access', 'pos.supervisor.approval', 'pos.cart.line.reduce']
+        );
+
+        $product = $this->createStockedProduct($setting, $location, 'SKU-BIND-1', 'Bind Test Product', 10000, $cashier->id);
+
+        // 1. Add product with qty 5
+        $resStore = $this->actingAs($cashier)->withSession(['setting_id' => $setting->id])
+            ->postJson(route('pos.sell.cart.lines.store'), ['product_id' => $product->id, 'qty' => 5]);
+        $lineId = $resStore->json('cart_snapshot.lines.0.line_id');
+
+        // 2. Request approval to reduce qty from 5 -> 2 (controller snapshots authoritative from_qty = 5)
+        $resReq = $this->actingAs($cashier)->withSession(['setting_id' => $setting->id])
+            ->postJson(route('pos.sell.approval-requests.store'), [
+                'action_type' => 'QTY_REDUCE',
+                'target_type' => 'pos_cart_line',
+                'target_id' => $lineId,
+                'payload' => ['qty' => 2],
+            ]);
+        $resReq->assertStatus(201);
+        $requestId = $resReq->json('request_id');
+
+        $storedRequest = \Modules\Pos\Entities\PosActionApprovalRequest::find($requestId);
+        $this->assertSame(5, $storedRequest->request_payload['from_qty'] ?? null);
+
+        // 3. Supervisor approves request
+        $this->actingAs($supervisor)->withSession(['setting_id' => $setting->id])
+            ->postJson(route('pos.supervisor.approval-requests.approve', ['id' => $requestId]))
+            ->assertOk();
+
+        $token = $this->actingAs($cashier)->withSession(['setting_id' => $setting->id])
+            ->getJson(route('pos.sell.approval-requests.show', ['id' => $requestId]))
+            ->json('approval_token');
+        $this->assertNotEmpty($token);
+
+        // 4. Attempting to reduce to qty 1 (instead of approved qty 2) MUST fail without consuming token
+        $this->actingAs($cashier)->withSession(['setting_id' => $setting->id])
+            ->patchJson(route('pos.sell.cart.lines.update', ['lineId' => $lineId]), [
+                'qty' => 1,
+                'approval_token' => $token,
+            ])->assertStatus(422);
+
+        $this->assertNull(\Modules\Pos\Entities\PosActionApprovalToken::where('token_hash', $token)->first()->consumed_at);
+
+        // 5. Increasing cart qty from 5 -> 6 causes source-quantity drift -> approved token for from_qty=5 MUST fail
+        $this->actingAs($cashier)->withSession(['setting_id' => $setting->id])
+            ->patchJson(route('pos.sell.cart.lines.update', ['lineId' => $lineId]), [
+                'qty' => 6,
+            ])->assertOk();
+
+        $this->actingAs($cashier)->withSession(['setting_id' => $setting->id])
+            ->patchJson(route('pos.sell.cart.lines.update', ['lineId' => $lineId]), [
+                'qty' => 2,
+                'approval_token' => $token,
+            ])->assertStatus(422);
+
+        $this->assertNull(\Modules\Pos\Entities\PosActionApprovalToken::where('token_hash', $token)->first()->consumed_at);
+    }
 }

@@ -8,9 +8,13 @@ use Modules\Pos\Entities\PosActionApprovalRequest;
 
 class PosCartActionAuthorizationService
 {
+    private readonly PosActionApprovalPolicyService $policyService;
+
     public function __construct(
-        private readonly PosApprovalTokenService $tokenService
+        private readonly PosApprovalTokenService $tokenService,
+        ?PosActionApprovalPolicyService $policyService = null
     ) {
+        $this->policyService = $policyService ?? app(PosActionApprovalPolicyService::class);
     }
 
     /**
@@ -68,7 +72,7 @@ class PosCartActionAuthorizationService
     /**
      * @return array{authorized: bool, reason: string|null, request: PosActionApprovalRequest|null}
      */
-    public function authorize(User $user, string $actionType, ?string $approvalToken = null): array
+    public function authorize(User $user, string $actionType, ?string $approvalToken = null, array $expected = []): array
     {
         // Super Admin users bypass all cart action restrictions
         if ($user->hasRole('Super Admin')) {
@@ -100,9 +104,8 @@ class PosCartActionAuthorizationService
 
         if ($approvalToken !== null && $approvalToken !== '') {
             try {
-                $request = $this->tokenService->validateAndConsume($approvalToken, $user->id, [
-                    'action_type' => $actionType,
-                ]);
+                $expectedContext = array_merge(['action_type' => $actionType], $expected);
+                $request = $this->tokenService->validateAndConsume($approvalToken, $user->id, $expectedContext);
 
                 if ($request->action_type !== $actionType) {
                     throw new DomainException('TOKEN_INVALID_OR_EXPIRED');
@@ -131,20 +134,6 @@ class PosCartActionAuthorizationService
      */
     private function permissionForAction(string $actionType): string
     {
-        if (PosActionApprovalRequest::isRetiredAction($actionType)) {
-            throw new DomainException('ACTION_RETIRED');
-        }
-
-        return match ($actionType) {
-            PosActionApprovalRequest::ACTION_CART_CLEAR => 'pos.cart.clear',
-            PosActionApprovalRequest::ACTION_LINE_REMOVE => 'pos.cart.line.remove',
-            PosActionApprovalRequest::ACTION_QTY_REDUCE => 'pos.cart.line.reduce',
-            // Both active row overrides share one direct permission.
-            PosActionApprovalRequest::ACTION_LINE_UNIT_PRICE_OVERRIDE => 'pos.overrides.price',
-            PosActionApprovalRequest::ACTION_LINE_TOTAL_OVERRIDE => 'pos.overrides.price',
-            PosActionApprovalRequest::ACTION_TRANSACTION_CANCEL => 'pos.void',
-            PosActionApprovalRequest::ACTION_CHECKOUT_AS_DEBT => 'pos.checkout.debt',
-            default => throw new DomainException('Invalid action type.'),
-        };
+        return $this->policyService->directPermissionForAction($actionType);
     }
 }

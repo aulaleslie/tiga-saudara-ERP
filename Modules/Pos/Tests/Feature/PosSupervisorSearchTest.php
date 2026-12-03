@@ -10,6 +10,8 @@ use Modules\Pos\Entities\PosTerminal;
 use Modules\Pos\Entities\PosTerminalPolicy;
 use Modules\Pos\Entities\PosSession;
 use Modules\Currency\Entities\Currency;
+use Modules\Pos\Entities\PosActionApprovalRequest;
+use Spatie\Permission\Models\Permission;
 use Spatie\Permission\Models\Role;
 use Tests\TestCase;
 
@@ -41,6 +43,7 @@ class PosSupervisorSearchTest extends TestCase
             'pos.access',
             'pos.safeDrops.approve',
             'pos.supervisor.approval',
+            'pos.cart.line.reduce',
         ] as $permission) {
             Permission::findOrCreate($permission, 'web');
         }
@@ -62,6 +65,7 @@ class PosSupervisorSearchTest extends TestCase
             'default_currency_position' => 'prefix',
             'notification_email' => 'notify@example.com',
             'footer_text' => 'Test',
+            'pos_enabled' => true,
         ]);
     }
 
@@ -88,6 +92,7 @@ class PosSupervisorSearchTest extends TestCase
             'setting_id' => (int) $setting->id,
             'terminal_id' => (int) $terminal->id,
             'opened_by' => (int) $user->id,
+            'cashier_user_id' => (int) $user->id,
             'status' => 'open',
             'opened_at' => now(),
             'expected_cash_total' => 1000000,
@@ -139,7 +144,7 @@ class PosSupervisorSearchTest extends TestCase
 
         $response->assertOk();
         $response->assertJsonCount(1, 'results');
-        $response->assertJsonPath('results.0.name', 'John Supervisor');
+        $response->assertJsonPath('results.0.name', 'JOHN SUPERVISOR');
     }
 
     public function test_search_respects_setting_scope()
@@ -164,7 +169,7 @@ class PosSupervisorSearchTest extends TestCase
 
         $response->assertOk();
         $response->assertJsonCount(1, 'results');
-        $response->assertJsonPath('results.0.name', 'Supervisor 1');
+        $response->assertJsonPath('results.0.name', 'SUPERVISOR 1');
     }
 
     public function test_search_filters_by_name()
@@ -184,7 +189,7 @@ class PosSupervisorSearchTest extends TestCase
 
         $response->assertOk();
         $response->assertJsonCount(1, 'results');
-        $response->assertJsonPath('results.0.name', 'Alice Supervisor');
+        $response->assertJsonPath('results.0.name', 'ALICE SUPERVISOR');
     }
 
     public function test_search_filters_by_email()
@@ -226,22 +231,27 @@ class PosSupervisorSearchTest extends TestCase
         $response->assertJsonPath('meta.result_count', 0);
     }
 
-    public function test_search_returns_empty_results_for_empty_query()
+    public function test_search_with_empty_or_missing_query_returns_eligible_supervisors()
     {
         $setting = $this->createSetting('Test Setting');
         $terminal = $this->createTerminal($setting);
         $user = $this->createUser($setting);
-        $session = $this->createActiveSession($setting, $terminal, $user);
+        $this->createActiveSession($setting, $terminal, $user);
         $this->actingAs($user);
 
         $this->createSupervisorWithTotp($setting, 'John Supervisor', 'john@example.com', true);
 
         session(['setting_id' => $setting->id]);
 
-        $response = $this->get(route('pos.sell.supervisors.search', ['q' => '   ']));
+        $responseMissing = $this->get(route('pos.sell.supervisors.search'));
+        $responseMissing->assertOk();
+        $responseMissing->assertJsonCount(1, 'results');
+        $responseMissing->assertJsonPath('results.0.name', 'JOHN SUPERVISOR');
 
-        $response->assertOk();
-        $response->assertJsonCount(0, 'results');
+        $responseBlank = $this->get(route('pos.sell.supervisors.search', ['q' => '   ']));
+        $responseBlank->assertOk();
+        $responseBlank->assertJsonCount(1, 'results');
+        $responseBlank->assertJsonPath('results.0.name', 'JOHN SUPERVISOR');
     }
 
     public function test_search_requires_both_permissions()
@@ -296,6 +306,102 @@ class PosSupervisorSearchTest extends TestCase
         $response->assertOk();
         $response->assertJsonCount(2, 'results');
         $response->assertJsonPath('meta.limit', 2);
+    }
+
+    public function test_search_is_action_specific_and_supports_super_admin()
+    {
+        $setting1 = $this->createSetting('Setting 1');
+        $setting2 = $this->createSetting('Setting 2');
+        $terminal = $this->createTerminal($setting1);
+        $user = $this->createUser($setting1);
+        $this->createActiveSession($setting1, $terminal, $user);
+        $this->actingAs($user);
+
+        // Pickup-only supervisor (should NOT match QTY_REDUCE)
+        $this->createSupervisorWithTotp($setting1, 'Pickup Only', 'pickup@example.com', true);
+
+        // QTY_REDUCE supervisor
+        $qtySup = User::create([
+            'name' => 'Qty Supervisor',
+            'email' => 'qty@example.com',
+            'password' => bcrypt('password'),
+            'is_active' => true,
+        ]);
+        $supervisorRole = Role::where('name', 'Supervisor')->first();
+        $qtySup->settings()->attach($setting1->id, ['role_id' => $supervisorRole->id]);
+        $qtySup->givePermissionTo(['pos.supervisor.approval', 'pos.cart.line.reduce']);
+        $this->twoFactorService->enableTwoFactor($qtySup, $this->twoFactorService->generateSecretKey());
+
+        // Super Admin in different setting with TOTP (should match)
+        $superAdmin = User::create([
+            'name' => 'Zed SuperAdmin',
+            'email' => 'super@example.com',
+            'password' => bcrypt('password'),
+            'is_active' => true,
+        ]);
+        $superAdmin->settings()->attach($setting2->id, ['role_id' => $supervisorRole->id]);
+        $superAdmin->assignRole('Super Admin');
+        $this->twoFactorService->enableTwoFactor($superAdmin, $this->twoFactorService->generateSecretKey());
+
+        session(['setting_id' => $setting1->id]);
+
+        $response = $this->get(route('pos.sell.supervisors.search', [
+            'action_type' => PosActionApprovalRequest::ACTION_QTY_REDUCE,
+        ]));
+
+        $response->assertOk();
+        $response->assertJsonCount(2, 'results');
+        $response->assertJsonPath('results.0.name', 'QTY SUPERVISOR');
+        $response->assertJsonPath('results.1.name', 'ZED SUPERADMIN');
+    }
+
+    public function test_search_rejects_unknown_and_retired_actions()
+    {
+        $setting = $this->createSetting('Test Setting');
+        $terminal = $this->createTerminal($setting);
+        $user = $this->createUser($setting);
+        $this->createActiveSession($setting, $terminal, $user);
+        $this->actingAs($user);
+        session(['setting_id' => $setting->id]);
+
+        $this->getJson(route('pos.sell.supervisors.search', ['action_type' => 'UNKNOWN_ACTION']))
+            ->assertStatus(422);
+
+        $this->getJson(route('pos.sell.supervisors.search', ['action_type' => PosActionApprovalRequest::ACTION_PRICE_OVERRIDE]))
+            ->assertStatus(422);
+    }
+
+    public function test_search_filters_eligibility_before_applying_limit()
+    {
+        $setting = $this->createSetting('Test Setting');
+        $terminal = $this->createTerminal($setting);
+        $user = $this->createUser($setting);
+        $this->createActiveSession($setting, $terminal, $user);
+        $this->actingAs($user);
+
+        // Create 3 alphabetically earlier users with TOTP but WITHOUT required permissions
+        $supervisorRole = Role::where('name', 'Supervisor')->first();
+        foreach (['AAA Ineligible', 'AAB Ineligible', 'AAC Ineligible'] as $idx => $name) {
+            $u = User::create([
+                'name' => $name,
+                'email' => "ineligible{$idx}@example.com",
+                'password' => bcrypt('password'),
+                'is_active' => true,
+            ]);
+            $u->settings()->attach($setting->id, ['role_id' => $supervisorRole->id]);
+            $this->twoFactorService->enableTwoFactor($u, $this->twoFactorService->generateSecretKey());
+        }
+
+        // Create 1 alphabetically later eligible supervisor
+        $this->createSupervisorWithTotp($setting, 'ZZZ Eligible Supervisor', 'zzz@example.com', true);
+
+        session(['setting_id' => $setting->id]);
+
+        $response = $this->get(route('pos.sell.supervisors.search', ['limit' => 1]));
+
+        $response->assertOk();
+        $response->assertJsonCount(1, 'results');
+        $response->assertJsonPath('results.0.name', 'ZZZ ELIGIBLE SUPERVISOR');
     }
 
     private function createUser(Setting $setting): User

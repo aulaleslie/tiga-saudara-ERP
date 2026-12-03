@@ -27,6 +27,10 @@ class Handler extends ExceptionHandler
         'current_password',
         'password',
         'password_confirmation',
+        'otp',
+        'otp_code',
+        'two_factor_secret',
+        'two_factor_recovery_codes',
     ];
 
     /**

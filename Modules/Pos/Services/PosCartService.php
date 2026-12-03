@@ -423,11 +423,35 @@ class PosCartService
         // but this backend check ensures defense-in-depth against API manipulation.
         if ($qty < (int) $line['qty']) {
             if ($user) {
-                $this->actionAuthorizationService->authorize(
+                $authResult = $this->actionAuthorizationService->authorizeWithoutConsuming(
                     $user,
                     PosActionApprovalRequest::ACTION_QTY_REDUCE,
-                    $approvalToken
+                    $approvalToken,
+                    [
+                        'setting_id' => $settingId,
+                        'pos_session_id' => $sessionId,
+                        'target_id' => $lineId,
+                    ]
                 );
+
+                if ($authResult['token_record'] !== null && $authResult['request'] !== null) {
+                    $reqPayload = is_array($authResult['request']->request_payload) ? $authResult['request']->request_payload : [];
+                    $approvedToQty = $reqPayload['qty'] ?? $reqPayload['to_qty'] ?? $reqPayload['new_qty'] ?? $reqPayload['requested_qty'] ?? null;
+                    if ($approvedToQty === null || (int) $approvedToQty !== $qty) {
+                        throw new DomainException('APPROVAL_VALUE_MISMATCH');
+                    }
+
+                    $approvedFromQty = $reqPayload['from_qty'] ?? $reqPayload['current_qty'] ?? null;
+                    if ($approvedFromQty !== null && (int) $approvedFromQty !== (int) $line['qty']) {
+                        throw new DomainException('APPROVAL_CONTEXT_DRIFT');
+                    }
+
+                    app(PosApprovalTokenService::class)->consumeToken(
+                        $authResult['token_record'],
+                        (int) $user->id,
+                        ['action_type' => PosActionApprovalRequest::ACTION_QTY_REDUCE, 'line_id' => $lineId, 'to_qty' => $qty]
+                    );
+                }
             } else {
                 throw new DomainException('Jumlah qty tidak dapat dikurangi tanpa otorisasi.');
             }
@@ -526,7 +550,12 @@ class PosCartService
             $this->actionAuthorizationService->authorize(
                 $user,
                 PosActionApprovalRequest::ACTION_LINE_REMOVE,
-                $approvalToken
+                $approvalToken,
+                [
+                    'setting_id' => $settingId,
+                    'pos_session_id' => $sessionId,
+                    'target_id' => $lineId,
+                ]
             );
         }
 
@@ -1944,7 +1973,12 @@ class PosCartService
             $this->actionAuthorizationService->authorize(
                 $user,
                 PosActionApprovalRequest::ACTION_CART_CLEAR,
-                $approvalToken
+                $approvalToken,
+                [
+                    'setting_id' => $settingId,
+                    'pos_session_id' => $sessionId,
+                    'target_id' => $sessionId,
+                ]
             );
         }
 

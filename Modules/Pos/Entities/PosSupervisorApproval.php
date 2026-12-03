@@ -41,6 +41,12 @@ class PosSupervisorApproval extends BaseModel
 
     public const RESULT_REJECTED = 'REJECTED';
 
+    public const METHOD_QUEUE = 'QUEUE';
+
+    public const METHOD_OTP = 'OTP';
+
+    public const METHOD_PIN = 'PIN';
+
     protected $table = 'pos_supervisor_approvals';
 
     protected $fillable = [
@@ -51,6 +57,7 @@ class PosSupervisorApproval extends BaseModel
         'requested_by',
         'approved_by',
         'approval_result',
+        'authorization_method',
         'reason',
         'context_snapshot',
         'occurred_at',
@@ -78,5 +85,10 @@ class PosSupervisorApproval extends BaseModel
     public function approver(): BelongsTo
     {
         return $this->belongsTo(User::class, 'approved_by');
+    }
+
+    public function effectiveAuthorizationMethod(): string
+    {
+        return $this->authorization_method ?: self::METHOD_QUEUE;
     }
 }

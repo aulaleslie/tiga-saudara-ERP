@@ -151,12 +151,20 @@ Route::group(['middleware' => ['auth', 'role.setting', 'pos.enabled', 'can:pos.a
         ->name('pos.sessions.close');
 });
 
+Route::group(['middleware' => ['auth', 'role.setting', 'pos.enabled', 'can:pos.access']], function () {
+    Route::get('/pos/sell/supervisors/search', [PosSellSupervisorController::class, 'search'])->name('pos.sell.supervisors.search');
+});
+
+Route::group(['middleware' => ['auth', 'role.setting', 'pos.enabled', 'can:pos.access', 'pos.session.active']], function () {
+    Route::post('/pos/sell/approval-requests/{id}/approve-otp', [PosCartApprovalController::class, 'approveWithOtp'])
+        ->name('pos.sell.approval-requests.approve-otp');
+});
+
 Route::group(['middleware' => ['auth', 'role.setting', 'pos.enabled', 'can:pos.access', 'can:pos.sell', 'pos.session.active']], function () {
     Route::get('/pos/sell', [PosSellController::class, 'index'])->name('pos.sell');
     Route::get('/pos/sell/products/search', [PosSellController::class, 'search'])->name('pos.sell.products.search');
     Route::get('/pos/sell/products/{product}/bundles', [PosSellController::class, 'productBundles'])->name('pos.sell.products.bundles');
     Route::get('/pos/sell/customers/search', [PosSellController::class, 'customerSearch'])->name('pos.sell.customers.search');
-    Route::get('/pos/sell/supervisors/search', [PosSellSupervisorController::class, 'search'])->name('pos.sell.supervisors.search');
     Route::post('/pos/sell/customers', [PosSellController::class, 'customerStore'])->name('pos.sell.customers.store');
 
     Route::post('/pos/sell/approval-requests', [PosCartApprovalController::class, 'store'])->name('pos.sell.approval-requests.store');

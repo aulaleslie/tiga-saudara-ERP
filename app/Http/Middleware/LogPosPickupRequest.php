@@ -21,7 +21,14 @@ class LogPosPickupRequest
                 'user_roles' => $user?->getRoleNames()->toArray(),
                 'session_id' => session('setting_id'),
                 'has_auth' => Auth::check(),
-                'request_data' => $request->all(),
+                'request_data' => $request->except([
+                    'otp',
+                    'otp_code',
+                    'supervisor_pin',
+                    'password',
+                    'two_factor_secret',
+                    'two_factor_recovery_codes',
+                ]),
             ]);
         }
 

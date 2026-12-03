@@ -298,11 +298,22 @@ class PosReturnRefundPayoutService
                     throw new DomainException('TOKEN_ALREADY_USED');
                 }
 
-                if ($lockedToken->expires_at->isPast()) {
+                if ($lockedToken->expires_at->lte(now())) {
                     if ($lockedRequest && $lockedRequest->status === PosActionApprovalRequest::STATUS_APPROVED) {
                         $lockedRequest->update(['status' => PosActionApprovalRequest::STATUS_EXPIRED]);
                     }
                     throw new DomainException('TOKEN_INVALID_OR_EXPIRED');
+                }
+
+                if ($lockedRequest && $lockedRequest->decided_by !== null) {
+                    $approver = User::query()->find($lockedRequest->decided_by);
+                    if (! $approver || ! app(PosActionApprovalPolicyService::class)->canApproveAction(
+                        $approver,
+                        PosActionApprovalRequest::ACTION_RETURN_REFUND_PAYOUT,
+                        $settingId
+                    )) {
+                        throw new DomainException('APPROVER_AUTHORITY_REVOKED');
+                    }
                 }
 
                 if (

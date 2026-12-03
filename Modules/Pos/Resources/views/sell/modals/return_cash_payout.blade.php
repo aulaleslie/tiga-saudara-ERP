@@ -337,6 +337,27 @@ document.addEventListener('DOMContentLoaded', function () {
                 if (!res.ok) throw new Error(json.message || 'Gagal mengajukan persetujuan.');
                 showFeedback('Permintaan persetujuan berhasil dikirim ke antrian supervisor.', 'info');
                 loadClaims(currentPage);
+
+                if (json.request_id && window.PosActionOtpModal && typeof Swal !== 'undefined') {
+                    const routeChoice = await Swal.fire({
+                        title: 'Pilih Metode Persetujuan',
+                        text: 'Permintaan persetujuan pembayaran retur telah dibuat. Anda dapat menunggu Antrian Persetujuan atau langsung verifikasi dengan OTP Supervisor.',
+                        icon: 'question',
+                        showCancelButton: true,
+                        confirmButtonText: 'Setujui dengan OTP',
+                        cancelButtonText: 'Tunggu Antrian Persetujuan',
+                    });
+                    if (routeChoice.isConfirmed) {
+                        window.PosActionOtpModal.open({
+                            requestId: json.request_id,
+                            actionType: 'RETURN_REFUND_PAYOUT',
+                            onApproved: () => {
+                                showFeedback('Persetujuan OTP diterima. Silakan klik Konfirmasi Penyerahan Tunai untuk menyerahkan uang.', 'success');
+                                loadClaims(currentPage);
+                            },
+                        });
+                    }
+                }
             } catch (err) {
                 showFeedback(err.message, 'danger');
                 reqBtn.disabled = false;
@@ -355,6 +376,27 @@ document.addEventListener('DOMContentLoaded', function () {
                 if (!res.ok) throw new Error(json.message || 'Gagal memeriksa status persetujuan.');
                 showFeedback(json.token_ready ? 'Persetujuan diterima. Silakan klik Konfirmasi Penyerahan Tunai.' : `Status persetujuan saat ini: ${json.status}.`, json.token_ready ? 'success' : 'info');
                 loadClaims(currentPage);
+
+                if (!json.token_ready && String(json.status || '').toUpperCase() === 'PENDING' && window.PosActionOtpModal && typeof Swal !== 'undefined') {
+                    const switchChoice = await Swal.fire({
+                        title: 'Permintaan Masih Pending',
+                        text: 'Permintaan pembayaran retur masih menunggu persetujuan. Ingin menyetujuinya sekarang dengan OTP Supervisor?',
+                        icon: 'info',
+                        showCancelButton: true,
+                        confirmButtonText: 'Setujui dengan OTP',
+                        cancelButtonText: 'Tetap Tunggu Antrian',
+                    });
+                    if (switchChoice.isConfirmed) {
+                        window.PosActionOtpModal.open({
+                            requestId: checkBtn.dataset.requestId,
+                            actionType: 'RETURN_REFUND_PAYOUT',
+                            onApproved: () => {
+                                showFeedback('Persetujuan OTP diterima. Silakan klik Konfirmasi Penyerahan Tunai untuk menyerahkan uang.', 'success');
+                                loadClaims(currentPage);
+                            },
+                        });
+                    }
+                }
             } catch (err) {
                 showFeedback(err.message, 'danger');
                 checkBtn.disabled = false;
