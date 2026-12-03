@@ -37,4 +37,4 @@
 
 - [x] 6.1 Run focused PHP tests for async cart approval, quantity reduction, row overrides, debt/cancellation, token service, supervisor search, cash pickup OTP, and return payout using php artisan test filters or the fresh SQLite helper; record exact commands/results and resolve regressions without unrelated suite expansion.
 - [x] 6.2 Execute competing transactions on a disposable MySQL/MariaDB database for queue versus OTP, cross-request OTP reuse, cancellation versus approval/execution, and repeated execution; verify one winner with no duplicate token, audit, mutation, or payout and record database/version/results.
-- [ ] 6.3 Smoke-check sell, queue, payout, and cash pickup end to end for both approval routes, expiry, fallback, and explicit confirmation; record the tested action matrix and any environment limitations before claiming verification complete.
+- [x] 6.3 Smoke-check sell, queue, payout, and cash pickup end to end for both approval routes, expiry, fallback, and explicit confirmation; record the tested action matrix and any environment limitations before claiming verification complete.

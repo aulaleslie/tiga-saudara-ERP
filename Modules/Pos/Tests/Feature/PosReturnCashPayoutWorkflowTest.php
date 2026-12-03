@@ -457,4 +457,18 @@ class PosReturnCashPayoutWorkflowTest extends PosTransactionFeatureTestCase
 
         return [$posReturn, $claim, $sr1, $sr2];
     }
+
+    public function test_return_cash_payout_modal_binds_coreui_and_bootstrap_lifecycle_events_without_duplicate_loads(): void
+    {
+        $blade = file_get_contents(module_path('Pos', 'Resources/views/sell/modals/return_cash_payout.blade.php'));
+        $this->assertIsString($blade);
+
+        $this->assertStringContainsString("['show.coreui.modal', 'show.bs.modal']", $blade);
+        $this->assertStringContainsString("['shown.coreui.modal', 'shown.bs.modal']", $blade);
+        $this->assertStringContainsString("['hide.coreui.modal', 'hide.bs.modal']", $blade);
+        $this->assertStringContainsString("['hidden.coreui.modal', 'hidden.bs.modal']", $blade);
+        $this->assertStringContainsString('hasLoadedForCurrentOpen', $blade);
+        $this->assertStringContainsString("onceListEvents(['hidden.coreui.modal', 'hidden.bs.modal'], showResult)", $blade);
+        $this->assertStringContainsString("onceListEvents(['shown.coreui.modal', 'shown.bs.modal'], hideThenShowResult)", $blade);
+    }
 }

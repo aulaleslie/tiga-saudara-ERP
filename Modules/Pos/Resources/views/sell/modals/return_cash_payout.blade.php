@@ -167,32 +167,50 @@ document.addEventListener('DOMContentLoaded', function () {
         const showResult = () => {
             if (window.jQuery && typeof window.jQuery(resultModalEl).modal === 'function') {
                 window.jQuery(resultModalEl).modal('show');
+            } else if (window.coreui?.Modal) {
+                window.coreui.Modal.getOrCreateInstance(resultModalEl).show();
             } else if (window.bootstrap?.Modal) {
                 window.bootstrap.Modal.getOrCreateInstance(resultModalEl).show();
             }
         };
 
-        // Handle all 4 Bootstrap modal lifecycle states cleanly:
+        const effectiveListState = (listModalState === 'hidden' && modalEl.classList.contains('show'))
+            ? 'shown'
+            : listModalState;
+
+        // Handle all 4 CoreUI/Bootstrap modal lifecycle states cleanly:
         // - hidden:  show result immediately
-        // - hiding:  wait for hidden.bs.modal, then show result
-        // - shown:   wait for hidden.bs.modal, then hide()
-        // - showing: wait for shown.bs.modal, then follow the shown path
-        if (listModalState === 'hidden') {
+        // - hiding:  wait for hidden event, then show result
+        // - shown:   wait for hidden event, then hide()
+        // - showing: wait for shown event, then follow the shown path
+        if (effectiveListState === 'hidden') {
             showResult();
             return;
         }
 
-        const onceListEvent = (eventName, handler) => {
-            if (window.jQuery && typeof window.jQuery(modalEl).modal === 'function') {
-                window.jQuery(modalEl).one(eventName, handler);
-            } else {
-                modalEl.addEventListener(eventName, handler, { once: true });
+        const onceListEvents = (eventNames, handler) => {
+            let fired = false;
+            const wrapped = () => {
+                if (fired) return;
+                fired = true;
+                eventNames.forEach((evt) => modalEl.removeEventListener(evt, wrapped));
+                if (window.jQuery) {
+                    window.jQuery(modalEl).off(eventNames.join(' '), wrapped);
+                }
+                handler();
+            };
+
+            eventNames.forEach((evt) => modalEl.addEventListener(evt, wrapped));
+            if (window.jQuery) {
+                window.jQuery(modalEl).on(eventNames.join(' '), wrapped);
             }
         };
 
         const hideListModal = () => {
             if (window.jQuery && typeof window.jQuery(modalEl).modal === 'function') {
                 window.jQuery(modalEl).modal('hide');
+            } else if (window.coreui?.Modal) {
+                window.coreui.Modal.getOrCreateInstance(modalEl).hide();
             } else if (window.bootstrap?.Modal) {
                 window.bootstrap.Modal.getOrCreateInstance(modalEl).hide();
             } else {
@@ -201,14 +219,14 @@ document.addEventListener('DOMContentLoaded', function () {
         };
 
         const hideThenShowResult = () => {
-            onceListEvent('hidden.bs.modal', showResult);
+            onceListEvents(['hidden.coreui.modal', 'hidden.bs.modal'], showResult);
             hideListModal();
         };
 
-        if (listModalState === 'hiding') {
-            onceListEvent('hidden.bs.modal', showResult);
-        } else if (listModalState === 'showing') {
-            onceListEvent('shown.bs.modal', hideThenShowResult);
+        if (effectiveListState === 'hiding') {
+            onceListEvents(['hidden.coreui.modal', 'hidden.bs.modal'], showResult);
+        } else if (effectiveListState === 'showing') {
+            onceListEvents(['shown.coreui.modal', 'shown.bs.modal'], hideThenShowResult);
         } else {
             hideThenShowResult();
         }
@@ -287,22 +305,50 @@ document.addEventListener('DOMContentLoaded', function () {
         });
     };
 
+    let hasLoadedForCurrentOpen = false;
+    const onListModalShow = () => {
+        listModalState = 'showing';
+        hasLoadedForCurrentOpen = false;
+    };
+    const deduplicateBackdrops = () => {
+        const backdrops = Array.from(document.querySelectorAll('.modal-backdrop'));
+        backdrops.slice(1).forEach((el) => el.remove());
+    };
+
+    const onListModalShown = () => {
+        listModalState = 'shown';
+        deduplicateBackdrops();
+        if (hasLoadedForCurrentOpen) return;
+        hasLoadedForCurrentOpen = true;
+        clearFeedback();
+        loadClaims(1);
+    };
+    const onListModalHide = () => {
+        listModalState = 'hiding';
+    };
+    const onListModalHidden = () => {
+        listModalState = 'hidden';
+        hasLoadedForCurrentOpen = false;
+    };
+
+    // CoreUI 3.2.2 dispatches *.coreui.modal as native DOM CustomEvents, which
+    // jQuery .on() treats as namespaced events and ignores. Always attach native
+    // listeners for CoreUI/Bootstrap events, plus jQuery listeners for Bootstrap compatibility.
+    ['show.coreui.modal', 'show.bs.modal'].forEach((evt) => modalEl.addEventListener(evt, onListModalShow));
+    ['shown.coreui.modal', 'shown.bs.modal'].forEach((evt) => modalEl.addEventListener(evt, onListModalShown));
+    ['hide.coreui.modal', 'hide.bs.modal'].forEach((evt) => modalEl.addEventListener(evt, onListModalHide));
+    ['hidden.coreui.modal', 'hidden.bs.modal'].forEach((evt) => modalEl.addEventListener(evt, onListModalHidden));
+
     if (window.jQuery) {
         window.jQuery(modalEl)
-            .on('show.bs.modal', () => { listModalState = 'showing'; })
-            .on('shown.bs.modal', () => {
-                listModalState = 'shown';
-                clearFeedback();
-                loadClaims(1);
-            })
-            .on('hide.bs.modal', () => { listModalState = 'hiding'; })
-            .on('hidden.bs.modal', () => { listModalState = 'hidden'; });
+            .on('show.bs.modal', onListModalShow)
+            .on('shown.bs.modal', onListModalShown)
+            .on('hide.bs.modal', onListModalHide)
+            .on('hidden.bs.modal', onListModalHidden);
     } else {
-        modalEl.addEventListener('show.bs.modal', () => { listModalState = 'showing'; });
-        modalEl.addEventListener('shown.bs.modal', () => { listModalState = 'shown'; });
-        modalEl.addEventListener('hide.bs.modal', () => { listModalState = 'hiding'; });
-        modalEl.addEventListener('hidden.bs.modal', () => { listModalState = 'hidden'; });
         document.getElementById('pos-btn-pembayaran-retur')?.addEventListener('click', () => {
+            if (hasLoadedForCurrentOpen) return;
+            hasLoadedForCurrentOpen = true;
             clearFeedback();
             loadClaims(1);
         });
