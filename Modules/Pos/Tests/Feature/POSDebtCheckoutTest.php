@@ -1365,6 +1365,223 @@ class POSDebtCheckoutTest extends TestCase
         $this->assertEquals($term->id, $sale->payment_term_id);
     }
 
+    public function test_debt_checkout_rejects_cart_total_drift_without_consuming_token_and_survives_unrelated_note(): void
+    {
+        $context = $this->createSplitCheckoutContext(false, [
+            'pos.access',
+            'pos.sell',
+            'pos.sessions.open',
+            'pos.checkout.payment',
+            'pos.checkout.debt.request',
+        ]);
+        $term = PaymentTerm::query()->create(['name' => 'NET 14 DRIFT', 'longevity' => 14]);
+        $supervisor = $this->createUserForSetting($context['setting'], 'DEBT DRIFT SUP', ['pos.access', 'pos.supervisor.approval', 'pos.checkout.debt']);
+
+        $this->addCartLine($context['cashier'], $context['setting'], $context['product']->id, 1);
+        $this->selectCustomerInCart($context['cashier'], $context['setting'], $context['customer']);
+
+        // 1. Request + approve debt checkout
+        $reqId1 = (int) $this->actingAs($context['cashier'])->withSession(['setting_id' => $context['setting']->id])
+            ->postJson(route('pos.sell.approval-requests.store'), [
+                'action_type' => 'CHECKOUT_AS_DEBT',
+                'target_type' => 'pos_cart',
+                'target_id' => 0,
+                'payload' => [],
+            ])
+            ->assertStatus(201)
+            ->json('request_id');
+
+        $this->actingAs($supervisor)->withSession(['setting_id' => $context['setting']->id])
+            ->postJson(route('pos.supervisor.approval-requests.approve', ['id' => $reqId1]))
+            ->assertOk();
+
+        $token1 = (string) $this->actingAs($context['cashier'])->withSession(['setting_id' => $context['setting']->id])
+            ->getJson(route('pos.sell.approval-requests.show', ['id' => $reqId1]))
+            ->assertOk()
+            ->json('approval_token');
+
+        // Relevant drift: add another unit of product so grand_total changes
+        $this->addCartLine($context['cashier'], $context['setting'], $context['product']->id, 1);
+
+        $this->finalize($context['cashier'], $context['setting'], [
+            'idempotency_key' => 'K-DEBT-DRIFT-001',
+            'is_debt' => true,
+            'payment_term_id' => $term->id,
+            'approval_token' => $token1,
+            'payment' => ['payment_method_id' => $context['methods']['cash']->id, 'amount_paid' => 0],
+        ])->assertStatus(422)
+            ->assertJsonPath('code', 'APPROVAL_CONTEXT_DRIFT');
+
+        $this->assertNull(
+            \Modules\Pos\Entities\PosActionApprovalToken::query()->where('token_hash', $token1)->value('consumed_at')
+        );
+
+        // 2. New request on updated cart, then unrelated note edit -> succeeds
+        $reqId2 = (int) $this->actingAs($context['cashier'])->withSession(['setting_id' => $context['setting']->id])
+            ->postJson(route('pos.sell.approval-requests.store'), [
+                'action_type' => 'CHECKOUT_AS_DEBT',
+                'target_type' => 'pos_cart',
+                'target_id' => 0,
+                'payload' => [],
+            ])
+            ->assertStatus(201)
+            ->json('request_id');
+
+        $this->actingAs($supervisor)->withSession(['setting_id' => $context['setting']->id])
+            ->postJson(route('pos.supervisor.approval-requests.approve', ['id' => $reqId2]))
+            ->assertOk();
+
+        $token2 = (string) $this->actingAs($context['cashier'])->withSession(['setting_id' => $context['setting']->id])
+            ->getJson(route('pos.sell.approval-requests.show', ['id' => $reqId2]))
+            ->assertOk()
+            ->json('approval_token');
+
+        $this->actingAs($context['cashier'])->withSession(['setting_id' => $context['setting']->id])
+            ->patchJson(route('pos.sell.cart.note.update'), ['note' => 'Unrelated debt note'])
+            ->assertOk();
+
+        $this->finalize($context['cashier'], $context['setting'], [
+            'idempotency_key' => 'K-DEBT-DRIFT-002',
+            'is_debt' => true,
+            'payment_term_id' => $term->id,
+            'approval_token' => $token2,
+            'payment' => ['payment_method_id' => $context['methods']['cash']->id, 'amount_paid' => 0],
+        ])->assertStatus(201);
+    }
+
+    public function test_debt_checkout_rejects_payment_amount_drift_and_preserves_token_on_inactive_product(): void
+    {
+        $context = $this->createSplitCheckoutContext(false, [
+            'pos.access',
+            'pos.sell',
+            'pos.sessions.open',
+            'pos.checkout.payment',
+            'pos.checkout.debt.request',
+        ]);
+        $term = PaymentTerm::query()->create(['name' => 'NET 7 PAY DRIFT', 'longevity' => 7]);
+        $supervisor = $this->createUserForSetting($context['setting'], 'DEBT PAY SUP', ['pos.access', 'pos.supervisor.approval', 'pos.checkout.debt']);
+
+        $this->addCartLine($context['cashier'], $context['setting'], $context['product']->id, 1);
+        $this->selectCustomerInCart($context['cashier'], $context['setting'], $context['customer']);
+
+        $reqId = (int) $this->actingAs($context['cashier'])->withSession(['setting_id' => $context['setting']->id])
+            ->postJson(route('pos.sell.approval-requests.store'), [
+                'action_type' => 'CHECKOUT_AS_DEBT',
+                'target_type' => 'pos_cart',
+                'target_id' => 0,
+                'payload' => ['amount_paid' => 0],
+            ])
+            ->assertStatus(201)
+            ->json('request_id');
+
+        $this->actingAs($supervisor)->withSession(['setting_id' => $context['setting']->id])
+            ->postJson(route('pos.supervisor.approval-requests.approve', ['id' => $reqId]))
+            ->assertOk();
+
+        $token = (string) $this->actingAs($context['cashier'])->withSession(['setting_id' => $context['setting']->id])
+            ->getJson(route('pos.sell.approval-requests.show', ['id' => $reqId]))
+            ->assertOk()
+            ->json('approval_token');
+
+        // 1. Inactive product failure must NOT consume or invalidate the approval token
+        $context['product']->update(['is_active' => false]);
+
+        $this->finalize($context['cashier'], $context['setting'], [
+            'idempotency_key' => 'K-DEBT-INACTIVE-001',
+            'is_debt' => true,
+            'payment_term_id' => $term->id,
+            'approval_token' => $token,
+            'payment' => ['payment_method_id' => $context['methods']['cash']->id, 'amount_paid' => 0],
+        ])->assertStatus(422)
+            ->assertJsonPath('code', 'PRODUCT_INACTIVE');
+
+        $this->assertNull(
+            \Modules\Pos\Entities\PosActionApprovalToken::query()->where('token_hash', $token)->value('consumed_at')
+        );
+
+        // 2. Reactivate product, then changing down payment amount must be rejected and invalidate the request without consuming token
+        $context['product']->update(['is_active' => true]);
+
+        $this->finalize($context['cashier'], $context['setting'], [
+            'idempotency_key' => 'K-DEBT-PAY-DRIFT-001',
+            'is_debt' => true,
+            'payment_term_id' => $term->id,
+            'approval_token' => $token,
+            'payment' => ['payment_method_id' => $context['methods']['cash']->id, 'amount_paid' => 1000],
+        ])->assertStatus(422)
+            ->assertJsonPath('code', 'APPROVAL_CONTEXT_DRIFT');
+
+        $this->assertNull(
+            \Modules\Pos\Entities\PosActionApprovalToken::query()->where('token_hash', $token)->value('consumed_at')
+        );
+    }
+
+    public function test_staged_debt_checkout_with_cart_token_fingerprints_staged_chain_and_succeeds(): void
+    {
+        $context = $this->createSplitCheckoutContext(false, [
+            'pos.access',
+            'pos.sell',
+            'pos.sessions.open',
+            'pos.checkout.payment',
+            'pos.checkout.debt.request',
+        ]);
+        $term = PaymentTerm::query()->create(['name' => 'NET 14 STAGED CHAIN', 'longevity' => 14]);
+        $supervisor = $this->createUserForSetting($context['setting'], 'DEBT CHAIN SUP', ['pos.access', 'pos.supervisor.approval', 'pos.checkout.debt']);
+
+        $this->addCartLine($context['cashier'], $context['setting'], $context['product']->id, 1);
+        $this->selectCustomerInCart($context['cashier'], $context['setting'], $context['customer']);
+
+        $cartToken = \Illuminate\Support\Str::uuid()->toString();
+        $stagedChain = [
+            'flow' => 'kasbon',
+            'payments' => [
+                [
+                    'method_id' => $context['methods']['cash']->id,
+                    'method_code' => 'CASH',
+                    'amount' => 1000,
+                ],
+            ],
+        ];
+
+        $reqId = (int) $this->actingAs($context['cashier'])
+            ->withSession([
+                'setting_id' => $context['setting']->id,
+                "payment_chain_{$cartToken}" => $stagedChain,
+            ])
+            ->postJson(route('pos.sell.approval-requests.store'), [
+                'action_type' => 'CHECKOUT_AS_DEBT',
+                'target_type' => 'pos_session',
+                'target_id' => $context['session']->id,
+                'payload' => ['cart_token' => $cartToken],
+            ])
+            ->assertStatus(201)
+            ->json('request_id');
+
+        $this->actingAs($supervisor)->withSession(['setting_id' => $context['setting']->id])
+            ->postJson(route('pos.supervisor.approval-requests.approve', ['id' => $reqId]))
+            ->assertOk();
+
+        $token = (string) $this->actingAs($context['cashier'])->withSession(['setting_id' => $context['setting']->id])
+            ->getJson(route('pos.sell.approval-requests.show', ['id' => $reqId]))
+            ->assertOk()
+            ->json('approval_token');
+
+        $this->actingAs($context['cashier'])
+            ->withSession([
+                'setting_id' => $context['setting']->id,
+                "payment_chain_{$cartToken}" => $stagedChain,
+            ])
+            ->postJson(route('pos.sell.checkout.finalize'), [
+                'idempotency_key' => 'K-DEBT-STAGED-CHAIN-001',
+                'cart_token' => $cartToken,
+                'flow' => 'kasbon',
+                'is_debt' => true,
+                'payment_term_id' => $term->id,
+                'approval_token' => $token,
+            ])
+            ->assertStatus(201);
+    }
+
     private function finalize(User $cashier, Setting $setting, array $payload)
     {
         return $this->actingAs($cashier)

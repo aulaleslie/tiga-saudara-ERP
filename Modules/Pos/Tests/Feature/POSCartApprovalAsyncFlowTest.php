@@ -385,4 +385,332 @@ class POSCartApprovalAsyncFlowTest extends TestCase
             ->assertOk()
             ->assertJsonPath('cart_snapshot.meta.line_count', 1);
     }
+
+    public function test_cart_clear_rejects_relevant_drift_and_survives_unrelated_note_edit(): void
+    {
+        $setting = $this->createSetting('BIZ POS CLEAR CTX', true);
+        [$cashier, $location, $session] = $this->createCashierAndOpenSession($setting, 'POS CLEAR CTX', []);
+
+        $supervisor = $this->createUserForSetting(
+            $setting,
+            'POS CLEAR CTX SUP',
+            ['pos.access', 'pos.supervisor.approval', 'pos.cart.clear']
+        );
+
+        $productA = $this->createStockedProduct($setting, $location, 'SKU-CC1', 'Product CC1', 10000, $cashier->id);
+        $productB = $this->createStockedProduct($setting, $location, 'SKU-CC2', 'Product CC2', 15000, $cashier->id);
+
+        $this->actingAs($cashier)->withSession(['setting_id' => $setting->id])
+            ->postJson(route('pos.sell.cart.lines.store'), ['product_id' => $productA->id, 'qty' => 1])
+            ->assertOk();
+
+        // Request 1: approve clear, then add another line (relevant drift) -> rejected without consuming token
+        $reqId1 = (int) $this->actingAs($cashier)->withSession(['setting_id' => $setting->id])
+            ->postJson(route('pos.sell.approval-requests.store'), [
+                'action_type' => PosActionApprovalRequest::ACTION_CART_CLEAR,
+                'target_type' => 'pos_session',
+                'target_id' => $session->id,
+            ])
+            ->assertStatus(201)
+            ->json('request_id');
+
+        $this->actingAs($supervisor)->withSession(['setting_id' => $setting->id])
+            ->postJson(route('pos.supervisor.approval-requests.approve', ['id' => $reqId1]))
+            ->assertOk();
+
+        $token1 = $this->actingAs($cashier)->withSession(['setting_id' => $setting->id])
+            ->getJson(route('pos.sell.approval-requests.show', ['id' => $reqId1]))
+            ->assertOk()
+            ->json('approval_token');
+
+        // Relevant drift: add another line
+        $this->actingAs($cashier)->withSession(['setting_id' => $setting->id])
+            ->postJson(route('pos.sell.cart.lines.store'), ['product_id' => $productB->id, 'qty' => 1])
+            ->assertOk();
+
+        $this->actingAs($cashier)->withSession(['setting_id' => $setting->id])
+            ->deleteJson(route('pos.sell.cart.clear', ['approval_token' => $token1]))
+            ->assertStatus(422);
+
+        $this->assertNull(
+            \Modules\Pos\Entities\PosActionApprovalToken::query()->where('token_hash', $token1)->value('consumed_at')
+        );
+
+        // Request 2: approve clear on 2-line cart, update unrelated note -> survives and clears
+        $reqId2 = (int) $this->actingAs($cashier)->withSession(['setting_id' => $setting->id])
+            ->postJson(route('pos.sell.approval-requests.store'), [
+                'action_type' => PosActionApprovalRequest::ACTION_CART_CLEAR,
+                'target_type' => 'pos_session',
+                'target_id' => $session->id,
+            ])
+            ->assertStatus(201)
+            ->json('request_id');
+
+        $this->actingAs($supervisor)->withSession(['setting_id' => $setting->id])
+            ->postJson(route('pos.supervisor.approval-requests.approve', ['id' => $reqId2]))
+            ->assertOk();
+
+        $token2 = $this->actingAs($cashier)->withSession(['setting_id' => $setting->id])
+            ->getJson(route('pos.sell.approval-requests.show', ['id' => $reqId2]))
+            ->assertOk()
+            ->json('approval_token');
+
+        $this->actingAs($cashier)->withSession(['setting_id' => $setting->id])
+            ->patchJson(route('pos.sell.cart.note.update'), ['note' => 'Unrelated note edit'])
+            ->assertOk();
+
+        $this->actingAs($cashier)->withSession(['setting_id' => $setting->id])
+            ->deleteJson(route('pos.sell.cart.clear', ['approval_token' => $token2]))
+            ->assertOk()
+            ->assertJsonPath('cart_snapshot.meta.line_count', 0);
+    }
+
+    public function test_line_remove_rejects_missing_line_and_drift_and_survives_unrelated_edits(): void
+    {
+        $setting = $this->createSetting('BIZ POS REMOVE CTX', true);
+        [$cashier, $location, $session] = $this->createCashierAndOpenSession($setting, 'POS REMOVE CTX', []);
+
+        $supervisor = $this->createUserForSetting(
+            $setting,
+            'POS REMOVE CTX SUP',
+            ['pos.access', 'pos.supervisor.approval', 'pos.cart.line.remove']
+        );
+
+        $productA = $this->createStockedProduct($setting, $location, 'SKU-RM1', 'Product RM1', 10000, $cashier->id);
+        $productB = $this->createStockedProduct($setting, $location, 'SKU-RM2', 'Product RM2', 12000, $cashier->id);
+
+        // Missing line at request creation -> 422
+        $this->actingAs($cashier)->withSession(['setting_id' => $setting->id])
+            ->postJson(route('pos.sell.approval-requests.store'), [
+                'action_type' => PosActionApprovalRequest::ACTION_LINE_REMOVE,
+                'target_type' => 'cart_line',
+                'target_id' => 999999,
+            ])
+            ->assertStatus(422);
+
+        $lineIdA = (int) $this->actingAs($cashier)->withSession(['setting_id' => $setting->id])
+            ->postJson(route('pos.sell.cart.lines.store'), ['product_id' => $productA->id, 'qty' => 2])
+            ->assertOk()
+            ->json('cart_snapshot.lines.0.line_id');
+
+        $reqId1 = (int) $this->actingAs($cashier)->withSession(['setting_id' => $setting->id])
+            ->postJson(route('pos.sell.approval-requests.store'), [
+                'action_type' => PosActionApprovalRequest::ACTION_LINE_REMOVE,
+                'target_type' => 'cart_line',
+                'target_id' => $lineIdA,
+            ])
+            ->assertStatus(201)
+            ->json('request_id');
+
+        $this->actingAs($supervisor)->withSession(['setting_id' => $setting->id])
+            ->postJson(route('pos.supervisor.approval-requests.approve', ['id' => $reqId1]))
+            ->assertOk();
+
+        $token1 = $this->actingAs($cashier)->withSession(['setting_id' => $setting->id])
+            ->getJson(route('pos.sell.approval-requests.show', ['id' => $reqId1]))
+            ->assertOk()
+            ->json('approval_token');
+
+        // Relevant drift: increase qty on target line A
+        $this->actingAs($cashier)->withSession(['setting_id' => $setting->id])
+            ->patchJson(route('pos.sell.cart.lines.update', ['lineId' => $lineIdA]), ['qty' => 3])
+            ->assertOk();
+
+        $this->actingAs($cashier)->withSession(['setting_id' => $setting->id])
+            ->deleteJson(route('pos.sell.cart.lines.destroy', ['lineId' => $lineIdA, 'approval_token' => $token1]))
+            ->assertStatus(422);
+
+        $this->assertNull(
+            \Modules\Pos\Entities\PosActionApprovalToken::query()->where('token_hash', $token1)->value('consumed_at')
+        );
+
+        // New request on updated line A, then unrelated edits (add line B + update note) -> survives and removes line A
+        $reqId2 = (int) $this->actingAs($cashier)->withSession(['setting_id' => $setting->id])
+            ->postJson(route('pos.sell.approval-requests.store'), [
+                'action_type' => PosActionApprovalRequest::ACTION_LINE_REMOVE,
+                'target_type' => 'cart_line',
+                'target_id' => $lineIdA,
+            ])
+            ->assertStatus(201)
+            ->json('request_id');
+
+        $this->actingAs($supervisor)->withSession(['setting_id' => $setting->id])
+            ->postJson(route('pos.supervisor.approval-requests.approve', ['id' => $reqId2]))
+            ->assertOk();
+
+        $token2 = $this->actingAs($cashier)->withSession(['setting_id' => $setting->id])
+            ->getJson(route('pos.sell.approval-requests.show', ['id' => $reqId2]))
+            ->assertOk()
+            ->json('approval_token');
+
+        $this->actingAs($cashier)->withSession(['setting_id' => $setting->id])
+            ->postJson(route('pos.sell.cart.lines.store'), ['product_id' => $productB->id, 'qty' => 1])
+            ->assertOk();
+
+        $this->actingAs($cashier)->withSession(['setting_id' => $setting->id])
+            ->patchJson(route('pos.sell.cart.note.update'), ['note' => 'Unrelated note'])
+            ->assertOk();
+
+        $this->actingAs($cashier)->withSession(['setting_id' => $setting->id])
+            ->deleteJson(route('pos.sell.cart.lines.destroy', ['lineId' => $lineIdA, 'approval_token' => $token2]))
+            ->assertOk()
+            ->assertJsonPath('cart_snapshot.meta.line_count', 1);
+    }
+
+    public function test_qty_reduce_rejects_missing_line_and_missing_context_hash_and_survives_unrelated_edits(): void
+    {
+        $setting = $this->createSetting('BIZ POS QTY CTX', true);
+        [$cashier, $location, $session] = $this->createCashierAndOpenSession($setting, 'POS QTY CTX', []);
+
+        $supervisor = $this->createUserForSetting(
+            $setting,
+            'POS QTY CTX SUP',
+            ['pos.access', 'pos.supervisor.approval', 'pos.cart.line.reduce']
+        );
+
+        $productA = $this->createStockedProduct($setting, $location, 'SKU-QR1', 'Product QR1', 10000, $cashier->id);
+        $productB = $this->createStockedProduct($setting, $location, 'SKU-QR2', 'Product QR2', 12000, $cashier->id);
+
+        // Missing line at request creation -> 422
+        $this->actingAs($cashier)->withSession(['setting_id' => $setting->id])
+            ->postJson(route('pos.sell.approval-requests.store'), [
+                'action_type' => PosActionApprovalRequest::ACTION_QTY_REDUCE,
+                'target_type' => 'cart_line',
+                'target_id' => 999999,
+                'payload' => ['qty' => 1],
+            ])
+            ->assertStatus(422);
+
+        $lineIdA = (int) $this->actingAs($cashier)->withSession(['setting_id' => $setting->id])
+            ->postJson(route('pos.sell.cart.lines.store'), ['product_id' => $productA->id, 'qty' => 4])
+            ->assertOk()
+            ->json('cart_snapshot.lines.0.line_id');
+
+        // Request without context_hash (legacy/incomplete payload) must be rejected, not silently bypassed
+        $legacyReq = PosActionApprovalRequest::create([
+            'setting_id' => $setting->id,
+            'pos_session_id' => $session->id,
+            'action_type' => PosActionApprovalRequest::ACTION_QTY_REDUCE,
+            'target_type' => 'cart_line',
+            'target_id' => $lineIdA,
+            'request_payload' => ['qty' => 2],
+            'requested_by' => $cashier->id,
+            'status' => PosActionApprovalRequest::STATUS_APPROVED,
+            'decided_by' => $supervisor->id,
+            'decided_at' => now(),
+        ]);
+        $legacyToken = app(\Modules\Pos\Services\PosApprovalTokenService::class)->issueToken($legacyReq);
+
+        $this->actingAs($cashier)->withSession(['setting_id' => $setting->id])
+            ->patchJson(route('pos.sell.cart.lines.update', ['lineId' => $lineIdA]), [
+                'qty' => 2,
+                'approval_token' => $legacyToken,
+            ])
+            ->assertStatus(422);
+
+        $this->assertNull(
+            \Modules\Pos\Entities\PosActionApprovalToken::query()->where('token_hash', $legacyToken)->value('consumed_at')
+        );
+
+        // Proper request with authoritative context survives unrelated edits (add line B + note)
+        $reqId = (int) $this->actingAs($cashier)->withSession(['setting_id' => $setting->id])
+            ->postJson(route('pos.sell.approval-requests.store'), [
+                'action_type' => PosActionApprovalRequest::ACTION_QTY_REDUCE,
+                'target_type' => 'cart_line',
+                'target_id' => $lineIdA,
+                'payload' => ['qty' => 2],
+            ])
+            ->assertStatus(201)
+            ->json('request_id');
+
+        $this->actingAs($supervisor)->withSession(['setting_id' => $setting->id])
+            ->postJson(route('pos.supervisor.approval-requests.approve', ['id' => $reqId]))
+            ->assertOk();
+
+        $token = $this->actingAs($cashier)->withSession(['setting_id' => $setting->id])
+            ->getJson(route('pos.sell.approval-requests.show', ['id' => $reqId]))
+            ->assertOk()
+            ->json('approval_token');
+
+        $this->actingAs($cashier)->withSession(['setting_id' => $setting->id])
+            ->postJson(route('pos.sell.cart.lines.store'), ['product_id' => $productB->id, 'qty' => 1])
+            ->assertOk();
+
+        $this->actingAs($cashier)->withSession(['setting_id' => $setting->id])
+            ->patchJson(route('pos.sell.cart.note.update'), ['note' => 'Unrelated note'])
+            ->assertOk();
+
+        $this->actingAs($cashier)->withSession(['setting_id' => $setting->id])
+            ->patchJson(route('pos.sell.cart.lines.update', ['lineId' => $lineIdA]), [
+                'qty' => 2,
+                'approval_token' => $token,
+            ])
+            ->assertOk()
+            ->assertJsonPath('cart_snapshot.lines.0.qty', 2);
+    }
+
+    public function test_context_drift_invalidates_request_so_restoring_original_values_cannot_revive_approval(): void
+    {
+        $setting = $this->createSetting('BIZ POS DRIFT INVALIDATE', true);
+        [$cashier, $location, $session] = $this->createCashierAndOpenSession($setting, 'POS DRIFT INV', ['pos.cart.line.remove']);
+
+        $supervisor = $this->createUserForSetting(
+            $setting,
+            'POS DRIFT INV SUP',
+            ['pos.access', 'pos.supervisor.approval', 'pos.cart.clear']
+        );
+
+        $productA = $this->createStockedProduct($setting, $location, 'SKU-DI1', 'Product DI1', 10000, $cashier->id);
+        $productB = $this->createStockedProduct($setting, $location, 'SKU-DI2', 'Product DI2', 12000, $cashier->id);
+
+        $this->actingAs($cashier)->withSession(['setting_id' => $setting->id])
+            ->postJson(route('pos.sell.cart.lines.store'), ['product_id' => $productA->id, 'qty' => 1])
+            ->assertOk();
+
+        $reqId = (int) $this->actingAs($cashier)->withSession(['setting_id' => $setting->id])
+            ->postJson(route('pos.sell.approval-requests.store'), [
+                'action_type' => PosActionApprovalRequest::ACTION_CART_CLEAR,
+                'target_type' => 'pos_session',
+                'target_id' => $session->id,
+            ])
+            ->assertStatus(201)
+            ->json('request_id');
+
+        $this->actingAs($supervisor)->withSession(['setting_id' => $setting->id])
+            ->postJson(route('pos.supervisor.approval-requests.approve', ['id' => $reqId]))
+            ->assertOk();
+
+        $token = (string) $this->actingAs($cashier)->withSession(['setting_id' => $setting->id])
+            ->getJson(route('pos.sell.approval-requests.show', ['id' => $reqId]))
+            ->assertOk()
+            ->json('approval_token');
+
+        // Introduce relevant drift (add product B)
+        $lineIdB = (int) $this->actingAs($cashier)->withSession(['setting_id' => $setting->id])
+            ->postJson(route('pos.sell.cart.lines.store'), ['product_id' => $productB->id, 'qty' => 1])
+            ->assertOk()
+            ->json('cart_snapshot.lines.1.line_id');
+
+        // Execution fails due to drift and invalidates the request without consuming the token
+        $this->actingAs($cashier)->withSession(['setting_id' => $setting->id])
+            ->deleteJson(route('pos.sell.cart.clear', ['approval_token' => $token]))
+            ->assertStatus(422);
+
+        $this->assertNull(
+            \Modules\Pos\Entities\PosActionApprovalToken::query()->where('token_hash', $token)->value('consumed_at')
+        );
+        $this->assertSame(
+            PosActionApprovalRequest::STATUS_EXPIRED,
+            PosActionApprovalRequest::query()->whereKey($reqId)->value('status')
+        );
+
+        // Restore original cart state (remove product B) -> same token MUST NOT revive approval
+        $this->actingAs($cashier)->withSession(['setting_id' => $setting->id])
+            ->deleteJson(route('pos.sell.cart.lines.destroy', ['lineId' => $lineIdB]))
+            ->assertOk();
+
+        $this->actingAs($cashier)->withSession(['setting_id' => $setting->id])
+            ->deleteJson(route('pos.sell.cart.clear', ['approval_token' => $token]))
+            ->assertStatus(422);
+    }
 }

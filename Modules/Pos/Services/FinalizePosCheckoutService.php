@@ -291,14 +291,6 @@ class FinalizePosCheckoutService
             if (!$this->authorizationService) {
                 throw new PosCheckoutValidationException('APPROVAL_REQUIRED', 'Layanan otorisasi tidak tersedia, tidak dapat memproses utang.');
             }
-            $authResult = $this->authorizationService->authorize(
-                $cashierUser,
-                PosActionApprovalRequest::ACTION_CHECKOUT_AS_DEBT,
-                $approvalToken
-            );
-            if (!$authResult['authorized']) {
-                throw new PosCheckoutValidationException('APPROVAL_REQUIRED', 'Otorisasi diperlukan untuk checkout sebagai utang.');
-            }
         }
 
         if ($resolvedCustomerId !== null && $resolvedCustomerId > 0) {
@@ -310,6 +302,52 @@ class FinalizePosCheckoutService
 
         if ($isDebt && ($resolvedCustomerId === null || $resolvedCustomerId <= 0)) {
             throw new PosCheckoutValidationException('CUSTOMER_REQUIRED', 'Pelanggan harus dipilih untuk checkout sebagai utang.');
+        }
+
+        $debtApprovalTokenForPosting = null;
+        if ($isDebt) {
+            $authResult = $this->authorizationService->authorizeWithoutConsuming(
+                $cashierUser,
+                PosActionApprovalRequest::ACTION_CHECKOUT_AS_DEBT,
+                $approvalToken,
+                [
+                    'setting_id' => $settingId,
+                    'pos_session_id' => $sessionId,
+                    'target_type' => 'pos_cart',
+                    'target_id' => 0,
+                ]
+            );
+            if (!$authResult['authorized']) {
+                throw new PosCheckoutValidationException('APPROVAL_REQUIRED', 'Otorisasi diperlukan untuk checkout sebagai utang.');
+            }
+            if ($authResult['token_record'] !== null && $authResult['request'] !== null) {
+                $reqPayload = is_array($authResult['request']->request_payload) ? $authResult['request']->request_payload : [];
+                $debtPaymentState = [
+                    'amount_paid' => (float) ($payment['amount_paid'] ?? 0),
+                    'payments' => is_array($payment['payments'] ?? null) ? $payment['payments'] : (
+                        ((float) ($payment['amount_paid'] ?? 0) > 0)
+                            ? [['payment_method_id' => $payment['payment_method_id'] ?? null, 'amount' => (float) ($payment['amount_paid'] ?? 0)]]
+                            : []
+                    ),
+                ];
+                try {
+                    app(PosActionContextService::class)->validateDebtCheckoutContext(
+                        $reqPayload,
+                        $cartSnapshot,
+                        $resolvedCustomerId,
+                        $paymentTermId,
+                        $debtPaymentState,
+                        $authResult['request']
+                    );
+                } catch (\DomainException $e) {
+                    throw new PosCheckoutValidationException(
+                        $e->getMessage(),
+                        'Konteks keranjang, pembayaran, atau pelanggan telah berubah sejak persetujuan Kasbon dibuat. Silakan ajukan permintaan baru.'
+                    );
+                }
+
+                $debtApprovalTokenForPosting = $approvalToken;
+            }
         }
 
         foreach ($cartLines as $line) {
@@ -412,7 +450,8 @@ class FinalizePosCheckoutService
             paidTotal: $paidTotal,
             changeTotal: $changeTotal,
             grandTotal: $grandTotal,
-            clientContext: $clientContext
+            clientContext: $clientContext,
+            debtApprovalToken: $debtApprovalTokenForPosting
         );
 
         // The cart mutation lock is held for this whole method (see finalize()),
@@ -1303,7 +1342,8 @@ class FinalizePosCheckoutService
         float $paidTotal,
         float $changeTotal,
         float $grandTotal,
-        ?array $clientContext
+        ?array $clientContext,
+        ?string $debtApprovalToken = null
     ): array {
         $checkoutId = (int) $checkout->id;
         $idempotencyKey = (string) $checkout->idempotency_key;
@@ -1363,9 +1403,33 @@ class FinalizePosCheckoutService
                 $grandTotal,
                 $checkoutId,
                 $clientContext,
+                $debtApprovalToken,
                 &$sequenceNamespaces
             ) {
                 $sequenceNamespaces = [];
+                if ($debtApprovalToken !== null && trim($debtApprovalToken) !== '') {
+                    $tokenService = app(PosApprovalTokenService::class);
+                    $lockedToken = $tokenService->lockTokenForUpdate($debtApprovalToken);
+                    if (! $lockedToken) {
+                        throw new PosCheckoutValidationException('TOKEN_INVALID_OR_EXPIRED', 'Token persetujuan Kasbon tidak valid atau kedaluwarsa.');
+                    }
+                    try {
+                        $tokenService->validateToken($debtApprovalToken, $cashierUserId, [
+                            'setting_id' => $settingId,
+                            'pos_session_id' => $sessionId,
+                            'action_type' => PosActionApprovalRequest::ACTION_CHECKOUT_AS_DEBT,
+                            'target_type' => 'pos_cart',
+                            'target_id' => 0,
+                        ]);
+                        $tokenService->consumeToken($lockedToken, $cashierUserId, [
+                            'action_type' => PosActionApprovalRequest::ACTION_CHECKOUT_AS_DEBT,
+                            'pos_session_id' => $sessionId,
+                        ]);
+                    } catch (\DomainException $e) {
+                        throw new PosCheckoutValidationException($e->getMessage(), 'Token persetujuan Kasbon tidak valid, sudah digunakan, atau dibatalkan.');
+                    }
+                }
+
                 $session = PosSession::query()
                     ->where('id', $sessionId)
                     ->where('setting_id', $settingId)

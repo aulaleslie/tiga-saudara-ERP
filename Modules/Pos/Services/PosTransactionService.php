@@ -372,26 +372,73 @@ class PosTransactionService
     public function cancel(
         PosTransaction $transaction,
         User $user,
-        ?string $approvalToken = null
+        ?string $approvalToken = null,
+        ?int $sessionId = null
     ): PosTransaction {
-        if ($transaction->status !== PosTransaction::STATUS_DRAFT) {
-            throw new PosTransactionValidationException(
-                'TRANSACTION_NOT_CANCELLABLE',
-                'Hanya transaksi draft yang dapat dibatalkan.'
-            );
+        $driftedRequest = null;
+
+        try {
+            return \Illuminate\Support\Facades\DB::transaction(function () use ($transaction, $user, $approvalToken, $sessionId, &$driftedRequest): PosTransaction {
+                $locked = PosTransaction::query()
+                    ->whereKey($transaction->id)
+                    ->lockForUpdate()
+                    ->first();
+
+                if (! $locked || $locked->status !== PosTransaction::STATUS_DRAFT) {
+                    throw new PosTransactionValidationException(
+                        'TRANSACTION_NOT_CANCELLABLE',
+                        'Hanya transaksi draft yang dapat dibatalkan.'
+                    );
+                }
+
+                $expected = [
+                    'setting_id' => (int) $locked->setting_id,
+                    'target_type' => 'pos_transaction',
+                    'target_id' => (int) $locked->id,
+                ];
+                if ($approvalToken !== null && trim($approvalToken) !== '') {
+                    $expected['pos_session_id'] = ($sessionId !== null && $sessionId > 0) ? $sessionId : 0;
+                } elseif ($sessionId !== null && $sessionId > 0) {
+                    $expected['pos_session_id'] = $sessionId;
+                }
+
+                $authResult = $this->actionAuthorizationService->authorizeWithoutConsuming(
+                    $user,
+                    PosActionApprovalRequest::ACTION_TRANSACTION_CANCEL,
+                    $approvalToken,
+                    $expected
+                );
+
+                if ($authResult['token_record'] !== null && $authResult['request'] !== null) {
+                    $reqPayload = is_array($authResult['request']->request_payload) ? $authResult['request']->request_payload : [];
+                    try {
+                        app(PosActionContextService::class)->validateTransactionCancelContext($reqPayload, $locked);
+                    } catch (\DomainException $e) {
+                        if ($e->getMessage() === 'APPROVAL_CONTEXT_DRIFT') {
+                            $driftedRequest = $authResult['request'];
+                        }
+                        throw $e;
+                    }
+
+                    app(PosApprovalTokenService::class)->consumeToken(
+                        $authResult['token_record'],
+                        (int) $user->id,
+                        ['action_type' => PosActionApprovalRequest::ACTION_TRANSACTION_CANCEL, 'transaction_id' => (int) $locked->id]
+                    );
+                }
+
+                $locked->update([
+                    'status' => PosTransaction::STATUS_CANCELLED,
+                ]);
+
+                return $locked->fresh();
+            });
+        } catch (\DomainException $e) {
+            if ($driftedRequest !== null) {
+                app(PosActionContextService::class)->invalidateRequestOnDrift($driftedRequest);
+            }
+            throw $e;
         }
-
-        $this->actionAuthorizationService->authorize(
-            $user,
-            PosActionApprovalRequest::ACTION_TRANSACTION_CANCEL,
-            $approvalToken
-        );
-
-        $transaction->update([
-            'status' => PosTransaction::STATUS_CANCELLED,
-        ]);
-
-        return $transaction;
     }
 
     /**

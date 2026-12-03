@@ -98,13 +98,101 @@ class PosCartApprovalController extends Controller
                 return response()->json(['message' => $e->getMessage()], 422);
             }
         } else {
+            $contextService = app(\Modules\Pos\Services\PosActionContextService::class);
+
             if ($actionType === \Modules\Pos\Entities\PosActionApprovalRequest::ACTION_QTY_REDUCE) {
                 $lineId = (int) $request->input('target_id');
                 $cart = app(\Modules\Pos\Services\PosCartSessionStore::class)->getCart($settingId, $sessionId);
                 $line = $cart['lines'][$lineId] ?? null;
-                if ($line !== null) {
-                    $payload['from_qty'] = (int) ($line['qty'] ?? 0);
+
+                if ($line === null) {
+                    return response()->json([
+                        'message' => 'Baris keranjang tidak ditemukan.',
+                    ], 422);
                 }
+
+                $requestedQty = $payload['qty']
+                    ?? $payload['to_qty']
+                    ?? $payload['new_qty']
+                    ?? $payload['requested_qty']
+                    ?? null;
+
+                if ($requestedQty === null || ! is_numeric($requestedQty)) {
+                    return response()->json([
+                        'message' => 'Kuantitas yang diminta wajib diisi dan berupa angka.',
+                    ], 422);
+                }
+
+                try {
+                    $contextPayload = $contextService->buildQtyReduceContext($cart, $lineId, $line, (int) $requestedQty);
+                } catch (DomainException $e) {
+                    return response()->json(['message' => $e->getMessage()], 422);
+                }
+
+                $payload = array_merge($payload, $contextPayload);
+            } elseif ($actionType === \Modules\Pos\Entities\PosActionApprovalRequest::ACTION_LINE_REMOVE) {
+                $lineId = (int) $request->input('target_id');
+                $cart = app(\Modules\Pos\Services\PosCartSessionStore::class)->getCart($settingId, $sessionId);
+                $line = $cart['lines'][$lineId] ?? null;
+
+                if ($line === null) {
+                    return response()->json([
+                        'message' => 'Baris keranjang tidak ditemukan.',
+                    ], 422);
+                }
+
+                $payload = array_merge($payload, $contextService->buildLineRemoveContext($cart, $lineId, $line));
+            } elseif ($actionType === \Modules\Pos\Entities\PosActionApprovalRequest::ACTION_CART_CLEAR) {
+                $cart = app(\Modules\Pos\Services\PosCartSessionStore::class)->getCart($settingId, $sessionId);
+                $payload = array_merge($payload, $contextService->buildCartClearContext($cart));
+            } elseif ($actionType === \Modules\Pos\Entities\PosActionApprovalRequest::ACTION_TRANSACTION_CANCEL) {
+                $transactionId = (int) $request->input('target_id');
+                $transaction = \Modules\Pos\Entities\PosTransaction::query()
+                    ->where('setting_id', $settingId)
+                    ->whereKey($transactionId)
+                    ->first();
+
+                if (! $transaction) {
+                    return response()->json([
+                        'message' => 'Transaksi tidak ditemukan.',
+                    ], 422);
+                }
+
+                if ($transaction->status !== \Modules\Pos\Entities\PosTransaction::STATUS_DRAFT) {
+                    return response()->json([
+                        'message' => 'Hanya transaksi draft yang dapat dibatalkan.',
+                    ], 422);
+                }
+
+                $payload = array_merge($payload, $contextService->buildTransactionCancelContext($transaction));
+            } elseif ($actionType === \Modules\Pos\Entities\PosActionApprovalRequest::ACTION_CHECKOUT_AS_DEBT) {
+                $cartSnapshotForDebt = $this->cartService->getSnapshot($settingId, $sessionId);
+                $paymentTermId = isset($payload['payment_term_id']) && is_numeric($payload['payment_term_id'])
+                    ? (int) $payload['payment_term_id']
+                    : null;
+
+                $chainPayments = null;
+                $cartToken = isset($payload['cart_token']) && is_string($payload['cart_token'])
+                    ? trim($payload['cart_token'])
+                    : null;
+                if ($cartToken !== null && $cartToken !== '') {
+                    $chain = $request->session()->get("payment_chain_{$cartToken}");
+                    if (is_array($chain) && is_array($chain['payments'] ?? null)) {
+                        $chainPayments = $chain['payments'];
+                    }
+                }
+
+                $debtPaymentState = [
+                    'amount_paid' => (float) ($payload['amount_paid'] ?? ($payload['payment']['amount_paid'] ?? 0)),
+                    'payments' => $chainPayments !== null ? $chainPayments : (
+                        is_array($payload['payments'] ?? null) ? $payload['payments'] : (
+                            ((float) ($payload['amount_paid'] ?? ($payload['payment']['amount_paid'] ?? 0)) > 0)
+                                ? [['payment_method_id' => $payload['payment']['payment_method_id'] ?? ($payload['payment_method_id'] ?? null), 'amount' => (float) ($payload['amount_paid'] ?? ($payload['payment']['amount_paid'] ?? 0))]]
+                                : []
+                        )
+                    ),
+                ];
+                $payload = array_merge($payload, $contextService->buildDebtCheckoutContext($cartSnapshotForDebt, $paymentTermId, $debtPaymentState));
             }
 
             if ($reason !== null) {
@@ -112,14 +200,29 @@ class PosCartApprovalController extends Controller
             }
         }
 
+        $targetType = match ($actionType) {
+            \Modules\Pos\Entities\PosActionApprovalRequest::ACTION_QTY_REDUCE,
+            \Modules\Pos\Entities\PosActionApprovalRequest::ACTION_LINE_REMOVE => 'pos_cart_line',
+            \Modules\Pos\Entities\PosActionApprovalRequest::ACTION_CART_CLEAR => 'pos_session',
+            \Modules\Pos\Entities\PosActionApprovalRequest::ACTION_TRANSACTION_CANCEL => 'pos_transaction',
+            \Modules\Pos\Entities\PosActionApprovalRequest::ACTION_CHECKOUT_AS_DEBT => 'pos_cart',
+            default => (string) $request->input('target_type'),
+        };
+
+        $targetId = match ($actionType) {
+            \Modules\Pos\Entities\PosActionApprovalRequest::ACTION_CART_CLEAR => $sessionId,
+            \Modules\Pos\Entities\PosActionApprovalRequest::ACTION_CHECKOUT_AS_DEBT => 0,
+            default => (int) $request->input('target_id'),
+        };
+
         try {
             $approvalRequest = $this->requestService->createRequest(
                 $settingId,
                 $sessionId,
                 $request->user(),
                 $actionType,
-                $request->input('target_type'),
-                $request->input('target_id'),
+                $targetType,
+                $targetId,
                 $payload
             );
         } catch (DomainException $e) {

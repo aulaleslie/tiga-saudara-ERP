@@ -421,6 +421,7 @@ class PosCartService
         // Backend validation: Enforce quantity reduction approval for non-privileged users
         // The frontend prevents direct reduction via input for non-privileged users,
         // but this backend check ensures defense-in-depth against API manipulation.
+        $qtyReduceTokenRecord = null;
         if ($qty < (int) $line['qty']) {
             if ($user) {
                 $authResult = $this->actionAuthorizationService->authorizeWithoutConsuming(
@@ -430,27 +431,22 @@ class PosCartService
                     [
                         'setting_id' => $settingId,
                         'pos_session_id' => $sessionId,
+                        'target_type' => 'pos_cart_line',
                         'target_id' => $lineId,
                     ]
                 );
 
                 if ($authResult['token_record'] !== null && $authResult['request'] !== null) {
                     $reqPayload = is_array($authResult['request']->request_payload) ? $authResult['request']->request_payload : [];
-                    $approvedToQty = $reqPayload['qty'] ?? $reqPayload['to_qty'] ?? $reqPayload['new_qty'] ?? $reqPayload['requested_qty'] ?? null;
-                    if ($approvedToQty === null || (int) $approvedToQty !== $qty) {
-                        throw new DomainException('APPROVAL_VALUE_MISMATCH');
-                    }
-
-                    $approvedFromQty = $reqPayload['from_qty'] ?? $reqPayload['current_qty'] ?? null;
-                    if ($approvedFromQty !== null && (int) $approvedFromQty !== (int) $line['qty']) {
-                        throw new DomainException('APPROVAL_CONTEXT_DRIFT');
-                    }
-
-                    app(PosApprovalTokenService::class)->consumeToken(
-                        $authResult['token_record'],
-                        (int) $user->id,
-                        ['action_type' => PosActionApprovalRequest::ACTION_QTY_REDUCE, 'line_id' => $lineId, 'to_qty' => $qty]
+                    app(PosActionContextService::class)->validateQtyReduceContext(
+                        $reqPayload,
+                        $cart,
+                        $lineId,
+                        $line,
+                        $qty,
+                        $authResult['request']
                     );
+                    $qtyReduceTokenRecord = $authResult['token_record'];
                 }
             } else {
                 throw new DomainException('Jumlah qty tidak dapat dikurangi tanpa otorisasi.');
@@ -518,9 +514,25 @@ class PosCartService
             $updatedLine['breakdown'] = $priceResult['breakdown'];
         }
 
+        $previousCart = $cart;
         $cart['lines'][$lineId] = $updatedLine;
 
         $this->cartSessionStore->putCart($settingId, $sessionId, $cart);
+
+        if ($qtyReduceTokenRecord !== null && $user !== null) {
+            try {
+                \Illuminate\Support\Facades\DB::transaction(function () use ($qtyReduceTokenRecord, $user, $lineId, $qty): void {
+                    app(PosApprovalTokenService::class)->consumeToken(
+                        $qtyReduceTokenRecord,
+                        (int) $user->id,
+                        ['action_type' => PosActionApprovalRequest::ACTION_QTY_REDUCE, 'line_id' => $lineId, 'to_qty' => $qty]
+                    );
+                });
+            } catch (\Throwable $e) {
+                $this->cartSessionStore->putCart($settingId, $sessionId, $previousCart);
+                throw $e;
+            }
+        }
 
         return $this->buildSnapshot($settingId, $sessionId, $cart);
     }
@@ -542,23 +554,6 @@ class PosCartService
     {
         $cart = $this->cartSessionStore->getCart($settingId, $sessionId);
         $this->assertActiveTransactionIsMutable($settingId, $cart);
-        $this->invalidateTotalPriceOverride($sessionId);
-        $this->invalidateLineTotalOverride($sessionId, $lineId);
-        $this->clearAppliedTotalOverride($cart);
-
-        if ($user) {
-            $this->actionAuthorizationService->authorize(
-                $user,
-                PosActionApprovalRequest::ACTION_LINE_REMOVE,
-                $approvalToken,
-                [
-                    'setting_id' => $settingId,
-                    'pos_session_id' => $sessionId,
-                    'target_id' => $lineId,
-                ]
-            );
-        }
-
         // Try to find line by line_id first
         $line = $cart['lines'][$lineId] ?? null;
 
@@ -581,8 +576,55 @@ class PosCartService
         // Check if this would violate loaded transaction empty constraint
         $this->assertNotLastLineOfLoadedTransaction($cart, $lineId);
 
+        $removeTokenRecord = null;
+        if ($user) {
+            $authResult = $this->actionAuthorizationService->authorizeWithoutConsuming(
+                $user,
+                PosActionApprovalRequest::ACTION_LINE_REMOVE,
+                $approvalToken,
+                [
+                    'setting_id' => $settingId,
+                    'pos_session_id' => $sessionId,
+                    'target_type' => 'pos_cart_line',
+                    'target_id' => $lineId,
+                ]
+            );
+
+            if ($authResult['token_record'] !== null && $authResult['request'] !== null) {
+                $reqPayload = is_array($authResult['request']->request_payload) ? $authResult['request']->request_payload : [];
+                app(PosActionContextService::class)->validateLineRemoveContext(
+                    $reqPayload,
+                    $cart,
+                    $lineId,
+                    $line,
+                    $authResult['request']
+                );
+                $removeTokenRecord = $authResult['token_record'];
+            }
+        }
+
+        $previousCart = $cart;
+        $this->invalidateTotalPriceOverride($sessionId);
+        $this->invalidateLineTotalOverride($sessionId, $lineId);
+        $this->clearAppliedTotalOverride($cart);
+
         unset($cart['lines'][$lineId]);
         $this->cartSessionStore->putCart($settingId, $sessionId, $cart);
+
+        if ($removeTokenRecord !== null && $user !== null) {
+            try {
+                \Illuminate\Support\Facades\DB::transaction(function () use ($removeTokenRecord, $user, $lineId): void {
+                    app(PosApprovalTokenService::class)->consumeToken(
+                        $removeTokenRecord,
+                        (int) $user->id,
+                        ['action_type' => PosActionApprovalRequest::ACTION_LINE_REMOVE, 'line_id' => $lineId]
+                    );
+                });
+            } catch (\Throwable $e) {
+                $this->cartSessionStore->putCart($settingId, $sessionId, $previousCart);
+                throw $e;
+            }
+        }
 
         return $this->buildSnapshot($settingId, $sessionId, $cart);
     }
@@ -1969,32 +2011,45 @@ class PosCartService
      */
     public function clear(int $settingId, int $sessionId, ?string $approvalToken = null, ?User $user = null): array
     {
-        if ($user) {
-            $this->actionAuthorizationService->authorize(
-                $user,
-                PosActionApprovalRequest::ACTION_CART_CLEAR,
-                $approvalToken,
-                [
-                    'setting_id' => $settingId,
-                    'pos_session_id' => $sessionId,
-                    'target_id' => $sessionId,
-                ]
-            );
-        }
-
-        return $this->withCartLock($settingId, $sessionId, function () use ($settingId, $sessionId): array {
-            return $this->clearWithinLock($settingId, $sessionId);
+        return $this->withCartLock($settingId, $sessionId, function () use ($settingId, $sessionId, $approvalToken, $user): array {
+            return $this->clearWithinLock($settingId, $sessionId, $approvalToken, $user);
         });
     }
 
     /**
      * @return array<string, mixed>
      */
-    private function clearWithinLock(int $settingId, int $sessionId): array
+    private function clearWithinLock(int $settingId, int $sessionId, ?string $approvalToken = null, ?User $user = null): array
     {
         // Check if we have a loaded transaction that would become empty
         $currentCart = $this->cartSessionStore->getCart($settingId, $sessionId);
         $this->assertActiveTransactionIsMutable($settingId, $currentCart);
+
+        $clearTokenRecord = null;
+        if ($user) {
+            $authResult = $this->actionAuthorizationService->authorizeWithoutConsuming(
+                $user,
+                PosActionApprovalRequest::ACTION_CART_CLEAR,
+                $approvalToken,
+                [
+                    'setting_id' => $settingId,
+                    'pos_session_id' => $sessionId,
+                    'target_type' => 'pos_session',
+                    'target_id' => $sessionId,
+                ]
+            );
+
+            if ($authResult['token_record'] !== null && $authResult['request'] !== null) {
+                $reqPayload = is_array($authResult['request']->request_payload) ? $authResult['request']->request_payload : [];
+                app(PosActionContextService::class)->validateCartClearContext(
+                    $reqPayload,
+                    $currentCart,
+                    $authResult['request']
+                );
+                $clearTokenRecord = $authResult['token_record'];
+            }
+        }
+
         $this->invalidateTotalPriceOverride($sessionId);
         $this->invalidateAllLineTotalOverrides($sessionId);
 
@@ -2007,6 +2062,21 @@ class PosCartService
 
         $cart = $this->cartSessionStore->emptyCart($settingId, $sessionId);
         $this->cartSessionStore->putCart($settingId, $sessionId, $cart);
+
+        if ($clearTokenRecord !== null && $user !== null) {
+            try {
+                \Illuminate\Support\Facades\DB::transaction(function () use ($clearTokenRecord, $user, $sessionId): void {
+                    app(PosApprovalTokenService::class)->consumeToken(
+                        $clearTokenRecord,
+                        (int) $user->id,
+                        ['action_type' => PosActionApprovalRequest::ACTION_CART_CLEAR, 'pos_session_id' => $sessionId]
+                    );
+                });
+            } catch (\Throwable $e) {
+                $this->cartSessionStore->putCart($settingId, $sessionId, $currentCart);
+                throw $e;
+            }
+        }
 
         return $this->buildSnapshot($settingId, $sessionId, $cart);
     }

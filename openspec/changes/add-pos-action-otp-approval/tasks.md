@@ -22,8 +22,8 @@
 
 ## 4. Context and execution guards
 
-- [ ] 4.1 Bind clear/remove/reduce requests to authoritative action-relevant cart context and validate under existing cart locks; verify exact approved value, relevant drift invalidation, unrelated edit survival, and loaded-transaction clear restrictions in focused cart tests.
-- [ ] 4.2 Reuse canonical row-override payload/fingerprint/coordinator behavior and bind cancellation/debt requests to relevant authoritative transaction/payment state; verify pricing dependency changes, unrelated edits, request permissions, and no mutation before Lanjutkan in focused override/debt/cancellation tests.
+- [x] 4.1 Bind clear/remove/reduce requests to authoritative action-relevant cart context and validate under existing cart locks; verify exact approved value, relevant drift invalidation, unrelated edit survival, and loaded-transaction clear restrictions in focused cart tests.
+- [x] 4.2 Reuse canonical row-override payload/fingerprint/coordinator behavior and bind cancellation/debt requests to relevant authoritative transaction/payment state; verify pricing dependency changes, unrelated edits, request permissions, and no mutation before Lanjutkan in focused override/debt/cancellation tests.
 - [x] 4.3 Make requester ownership unconditional in token validation and recheck approver activity, store, and action permissions at execution for both routes; verify cross-requester/session/action rejection and authority revocation without token consumption or partial mutation.
 - [x] 4.4 Apply shared execution guards to payout's custom locked token/request validation while preserving claim version/amount/paying-session eligibility; verify claim drift, revoked authority, token reuse, and atomic payout failure using focused payout tests.
 
@@ -35,6 +35,6 @@
 
 ## 6. Focused integration verification
 
-- [ ] 6.1 Run focused PHP tests for async cart approval, quantity reduction, row overrides, debt/cancellation, token service, supervisor search, cash pickup OTP, and return payout using php artisan test filters or the fresh SQLite helper; record exact commands/results and resolve regressions without unrelated suite expansion.
-- [ ] 6.2 Execute competing transactions on a disposable MySQL/MariaDB database for queue versus OTP, cross-request OTP reuse, cancellation versus approval/execution, and repeated execution; verify one winner with no duplicate token, audit, mutation, or payout and record database/version/results.
+- [x] 6.1 Run focused PHP tests for async cart approval, quantity reduction, row overrides, debt/cancellation, token service, supervisor search, cash pickup OTP, and return payout using php artisan test filters or the fresh SQLite helper; record exact commands/results and resolve regressions without unrelated suite expansion.
+- [x] 6.2 Execute competing transactions on a disposable MySQL/MariaDB database for queue versus OTP, cross-request OTP reuse, cancellation versus approval/execution, and repeated execution; verify one winner with no duplicate token, audit, mutation, or payout and record database/version/results.
 - [ ] 6.3 Smoke-check sell, queue, payout, and cash pickup end to end for both approval routes, expiry, fallback, and explicit confirmation; record the tested action matrix and any environment limitations before claiming verification complete.

@@ -494,10 +494,23 @@ class PosTransactionController extends Controller
             }
             $this->assertSettingScope($transaction, $settingId);
 
+            $sessionId = (int) $request->attributes->get('pos_session_id');
+            if ($sessionId <= 0 && $request->attributes->get('pos_active_session') instanceof \Modules\Pos\Entities\PosSession) {
+                $sessionId = (int) $request->attributes->get('pos_active_session')->id;
+            }
+            if ($sessionId <= 0 && $request->user()) {
+                $sessionId = (int) (\Modules\Pos\Entities\PosSession::query()
+                    ->where('setting_id', $settingId)
+                    ->where('cashier_user_id', $request->user()->id)
+                    ->where('status', \Modules\Pos\Entities\PosSession::STATUS_OPEN)
+                    ->value('id') ?? 0);
+            }
+
             $transaction = $this->transactionService->cancel(
                 $transaction,
                 $request->user(),
-                $validated['approval_token'] ?? null
+                $validated['approval_token'] ?? null,
+                $sessionId > 0 ? $sessionId : null
             );
 
             return response()->json([
