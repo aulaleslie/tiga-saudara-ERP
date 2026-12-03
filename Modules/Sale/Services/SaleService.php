@@ -222,6 +222,7 @@ class SaleService
 
             $updateData = [
                 'date' => $data['date'],
+                'due_date' => $data['due_date'] ?? $sale->due_date,
                 'reference' => $newReference ?? ($data['reference'] ?? $sale->reference),
                 'customer_id' => $data['customer_id'],
                 'customer_name' => $customer->customer_name,

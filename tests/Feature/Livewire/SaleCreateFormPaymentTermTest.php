@@ -125,4 +125,101 @@ class SaleCreateFormPaymentTermTest extends TestCase
             ->assertSet('dueDateIsManual', false)
             ->assertSet('dueDate', $expectedDueDate);
     }
+
+    public function test_customer_default_can_be_overridden_survives_unrelated_update_and_resets_on_customer_switch(): void
+    {
+        $net60 = PaymentTerm::firstOrCreate(
+            ['name' => 'Net 60'],
+            ['longevity' => 60]
+        );
+
+        $customerA = Customer::factory()->create([
+            'payment_term_id' => $this->net30Term->id,
+            'setting_id' => $this->setting->id,
+        ]);
+        $customerB = Customer::factory()->create([
+            'payment_term_id' => $net60->id,
+            'setting_id' => $this->setting->id,
+        ]);
+
+        $today = now()->format('Y-m-d');
+
+        Livewire::test(CreateForm::class, ['idempotencyToken' => 'test-token'])
+            ->set('date', $today)
+            ->dispatch('customerSelected', $customerA->id)
+            ->assertSet('paymentTermId', $this->net30Term->id)
+            ->assertSet('dueDate', now()->addDays(30)->format('Y-m-d'))
+            ->dispatch('payment-term-changed', $this->codTerm->id)
+            ->assertSet('paymentTermId', $this->codTerm->id)
+            ->assertSet('dueDate', $today)
+            ->set('note', 'Unrelated sale note')
+            ->assertSet('paymentTermId', $this->codTerm->id)
+            ->assertSet('dueDate', $today)
+            ->dispatch('customerSelected', $customerB->id)
+            ->assertSet('customerId', $customerB->id)
+            ->assertSet('paymentTermId', $net60->id)
+            ->assertSet('dueDate', now()->addDays(60)->format('Y-m-d'));
+
+        $this->assertSame($this->net30Term->id, $customerA->fresh()->payment_term_id);
+    }
+
+    public function test_manual_payment_term_override_persists_on_sale_create_without_changing_customer_default(): void
+    {
+        $unit = \Modules\Setting\Entities\Unit::create([
+            'name' => 'Piece',
+            'short_name' => 'PCS',
+            'operator' => '*',
+            'operation_value' => 1,
+        ]);
+        $product = \Modules\Product\Entities\Product::create([
+            'product_name' => 'Sale Persistence Product',
+            'product_code' => 'SALE-TERM-01',
+            'product_quantity' => 50,
+            'setting_id' => $this->setting->id,
+            'product_cost' => 10000,
+            'product_price' => 15000,
+            'product_unit' => 'PCS',
+            'unit_id' => $unit->id,
+        ]);
+        $customer = Customer::factory()->create([
+            'payment_term_id' => $this->net30Term->id,
+            'setting_id' => $this->setting->id,
+        ]);
+
+        \Gloudemans\Shoppingcart\Facades\Cart::instance('sale')->destroy();
+
+        $component = Livewire::test(CreateForm::class, ['idempotencyToken' => 'token-sale-persist-override'])
+            ->set('date', now()->format('Y-m-d'))
+            ->dispatch('customerSelected', $customer->id)
+            ->assertSet('paymentTermId', $this->net30Term->id)
+            ->dispatch('payment-term-changed', $this->codTerm->id)
+            ->assertSet('paymentTermId', $this->codTerm->id);
+
+        Livewire::test(\App\Livewire\ProductCart::class, ['cartInstance' => 'sale'])
+            ->set('setting_id', $this->setting->id)
+            ->call('productSelected', [
+                'id' => $product->id,
+                'product_name' => $product->product_name,
+                'product_code' => $product->product_code,
+                'product_quantity' => 50,
+                'product_unit' => 'PCS',
+                'product_price' => 15000,
+                'product_cost' => 10000,
+                'product_tax_type' => 0,
+                'product_order_tax' => 0,
+            ]);
+
+        $component->call('submit', (string) $customer->id, (string) $this->codTerm->id)
+            ->assertHasNoErrors();
+
+        $saved = \Modules\Sale\Entities\Sale::query()
+            ->where('customer_id', $customer->id)
+            ->latest('id')
+            ->firstOrFail();
+
+        $this->assertSame($this->codTerm->id, $saved->payment_term_id);
+        $this->assertSame($this->net30Term->id, $customer->fresh()->payment_term_id);
+
+        \Gloudemans\Shoppingcart\Facades\Cart::instance('sale')->destroy();
+    }
 }

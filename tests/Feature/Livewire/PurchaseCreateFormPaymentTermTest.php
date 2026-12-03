@@ -288,6 +288,106 @@ class PurchaseCreateFormPaymentTermTest extends TestCase
             ->assertSet('due_date', $expectedDueDate);
     }
 
+    public function test_supplier_default_can_be_overridden_survives_unrelated_update_and_resets_on_supplier_switch(): void
+    {
+        $net60 = PaymentTerm::firstOrCreate(
+            ['name' => 'Net 60'],
+            ['longevity' => 60]
+        );
+
+        $supplierA = Supplier::factory()->create([
+            'payment_term_id' => $this->net30Term->id,
+            'setting_id' => $this->setting->id,
+        ]);
+        $supplierB = Supplier::factory()->create([
+            'payment_term_id' => $net60->id,
+            'setting_id' => $this->setting->id,
+        ]);
+
+        $today = now()->format('Y-m-d');
+
+        Livewire::test(CreateForm::class, ['idempotencyToken' => 'test-token'])
+            ->set('date', $today)
+            ->dispatch('supplierSelected', $supplierA->id)
+            ->assertSet('payment_term', $this->net30Term->id)
+            ->assertSet('due_date', now()->addDays(30)->format('Y-m-d'))
+            ->dispatch('payment-term-changed', $this->codTerm->id)
+            ->assertSet('payment_term', $this->codTerm->id)
+            ->assertSet('due_date', $today)
+            ->set('note', 'Unrelated note update')
+            ->assertSet('payment_term', $this->codTerm->id)
+            ->assertSet('due_date', $today)
+            ->dispatch('supplierSelected', $supplierB->id)
+            ->assertSet('supplier_id', $supplierB->id)
+            ->assertSet('payment_term', $net60->id)
+            ->assertSet('due_date', now()->addDays(60)->format('Y-m-d'));
+
+        $this->assertSame($this->net30Term->id, $supplierA->fresh()->payment_term_id);
+    }
+
+    public function test_manual_payment_term_override_persists_on_purchase_create_without_changing_supplier_default(): void
+    {
+        $unit = \Modules\Setting\Entities\Unit::create([
+            'name' => 'Piece',
+            'short_name' => 'PCS',
+            'operator' => '*',
+            'operation_value' => 1,
+        ]);
+        $product = \Modules\Product\Entities\Product::create([
+            'product_name' => 'Persistence Test Product',
+            'product_code' => 'PUR-TERM-01',
+            'product_quantity' => 50,
+            'setting_id' => $this->setting->id,
+            'product_cost' => 10000,
+            'product_price' => 15000,
+            'product_unit' => 'PCS',
+            'unit_id' => $unit->id,
+        ]);
+        $supplier = Supplier::factory()->create([
+            'payment_term_id' => $this->net30Term->id,
+            'setting_id' => $this->setting->id,
+        ]);
+
+        \Gloudemans\Shoppingcart\Facades\Cart::instance('purchase')->destroy();
+
+        $component = Livewire::test(CreateForm::class, ['idempotencyToken' => 'token-persist-override'])
+            ->set('date', now()->format('Y-m-d'))
+            ->dispatch('supplierSelected', $supplier->id)
+            ->assertSet('payment_term', $this->net30Term->id)
+            ->dispatch('payment-term-changed', $this->codTerm->id)
+            ->assertSet('payment_term', $this->codTerm->id);
+
+        Livewire::test(\App\Livewire\ProductCart::class, ['cartInstance' => 'purchase'])
+            ->set('setting_id', $this->setting->id)
+            ->set('isPkp', false)
+            ->call('productSelected', [
+                'id' => $product->id,
+                'product_name' => $product->product_name,
+                'product_code' => $product->product_code,
+                'product_quantity' => 50,
+                'product_unit' => 'PCS',
+                'product_price' => 15000,
+                'product_cost' => 10000,
+                'product_tax_type' => 0,
+                'product_order_tax' => 0,
+                'last_purchase_price' => 10000,
+                'average_purchase_price' => 10000,
+            ]);
+
+        $component->call('submit', (string) $supplier->id, (string) $this->codTerm->id)
+            ->assertHasNoErrors();
+
+        $saved = \Modules\Purchase\Entities\Purchase::query()
+            ->where('supplier_id', $supplier->id)
+            ->latest('id')
+            ->firstOrFail();
+
+        $this->assertSame($this->codTerm->id, $saved->payment_term_id);
+        $this->assertSame($this->net30Term->id, $supplier->fresh()->payment_term_id);
+
+        \Gloudemans\Shoppingcart\Facades\Cart::instance('purchase')->destroy();
+    }
+
     private function assertDueDateInputValue(string $html, string $expectedValue): void
     {
         $pattern = '/id="due_date"[^>]*value="' . preg_quote($expectedValue, '/') . '"/';

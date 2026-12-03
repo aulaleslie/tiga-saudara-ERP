@@ -13,6 +13,7 @@
         </button>
 
         <div class="dropdown-menu w-100 shadow p-2 show"
+             wire:ignore.self
              x-cloak
              x-show="isOpen"
              style="position: absolute; z-index: 1050; max-height: 300px; overflow-y: auto; top: 100%; left: 0; right: 0;">

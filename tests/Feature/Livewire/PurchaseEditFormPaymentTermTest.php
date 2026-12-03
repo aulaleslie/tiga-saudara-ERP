@@ -154,6 +154,98 @@ class PurchaseEditFormPaymentTermTest extends TestCase
             ->assertSet('due_date', $currentDueDate);
     }
 
+    public function test_edit_initialization_preserves_saved_override_differing_from_supplier_default(): void
+    {
+        $supplier = Supplier::factory()->create([
+            'payment_term_id' => $this->net30Term->id,
+            'setting_id' => $this->setting->id,
+        ]);
+        $purchase = $this->createPurchase($this->codTerm->id, $supplier->id);
+
+        Livewire::test(EditForm::class, ['purchaseId' => $purchase->id])
+            ->assertSet('supplier_id', $supplier->id)
+            ->assertSet('payment_term', $this->codTerm->id);
+    }
+
+    public function test_supplier_default_override_survives_unrelated_update_and_resets_on_supplier_switch(): void
+    {
+        $supplierA = Supplier::factory()->create([
+            'payment_term_id' => $this->net30Term->id,
+            'setting_id' => $this->setting->id,
+        ]);
+        $supplierB = Supplier::factory()->create([
+            'payment_term_id' => $this->net60Term->id,
+            'setting_id' => $this->setting->id,
+        ]);
+        $purchase = $this->createPurchase($this->codTerm->id, $this->supplier->id);
+        $today = now()->format('Y-m-d');
+
+        Livewire::test(EditForm::class, ['purchaseId' => $purchase->id])
+            ->set('date', $today)
+            ->dispatch('supplierSelected', $supplierA->id)
+            ->assertSet('payment_term', $this->net30Term->id)
+            ->assertSet('due_date', now()->addDays(30)->format('Y-m-d'))
+            ->dispatch('payment-term-changed', $this->codTerm->id)
+            ->assertSet('payment_term', $this->codTerm->id)
+            ->assertSet('due_date', $today)
+            ->set('note', 'Unrelated edit note')
+            ->assertSet('payment_term', $this->codTerm->id)
+            ->assertSet('due_date', $today)
+            ->dispatch('supplierSelected', $supplierB->id)
+            ->assertSet('supplier_id', $supplierB->id)
+            ->assertSet('payment_term', $this->net60Term->id)
+            ->assertSet('due_date', now()->addDays(60)->format('Y-m-d'));
+
+        $this->assertSame($this->net30Term->id, $supplierA->fresh()->payment_term_id);
+    }
+
+    public function test_manual_payment_term_override_persists_on_purchase_edit_without_changing_supplier_default(): void
+    {
+        $unit = \Modules\Setting\Entities\Unit::create([
+            'name' => 'Piece',
+            'short_name' => 'PCS',
+            'operator' => '*',
+            'operation_value' => 1,
+        ]);
+        $product = \Modules\Product\Entities\Product::create([
+            'product_name' => 'Edit Persistence Product',
+            'product_code' => 'PUR-EDIT-TERM-01',
+            'product_quantity' => 50,
+            'setting_id' => $this->setting->id,
+            'product_cost' => 10000,
+            'product_price' => 15000,
+            'product_unit' => 'PCS',
+            'unit_id' => $unit->id,
+        ]);
+        $supplier = Supplier::factory()->create([
+            'payment_term_id' => $this->net30Term->id,
+            'setting_id' => $this->setting->id,
+        ]);
+        $purchase = $this->createPurchase($this->net30Term->id, $supplier->id);
+        \Modules\Purchase\Entities\PurchaseDetail::create([
+            'purchase_id' => $purchase->id,
+            'product_id' => $product->id,
+            'product_name' => $product->product_name,
+            'product_code' => $product->product_code,
+            'quantity' => 1,
+            'price' => 10000,
+            'unit_price' => 10000,
+            'sub_total' => 10000,
+            'product_discount_amount' => 0,
+            'product_discount_type' => 'fixed',
+            'product_tax_amount' => 0,
+        ]);
+
+        Livewire::test(EditForm::class, ['purchaseId' => $purchase->id])
+            ->dispatch('payment-term-changed', $this->codTerm->id)
+            ->assertSet('payment_term', $this->codTerm->id)
+            ->call('submit', (string) $supplier->id, (string) $this->codTerm->id)
+            ->assertHasNoErrors();
+
+        $this->assertSame($this->codTerm->id, $purchase->fresh()->payment_term_id);
+        $this->assertSame($this->net30Term->id, $supplier->fresh()->payment_term_id);
+    }
+
     private function createPurchase(?int $paymentTermId, int $supplierId): Purchase
     {
         return Purchase::create([
