@@ -83,7 +83,14 @@ class SalePaymentsController extends Controller
 
         toast('Pembayaran berhasil dibuat!', 'success');
 
-        return redirect()->route('sales.index');
+        $returnContext = \App\Support\Documents\DetailReturnContext::fromRequest($request);
+        $redirectUrl = \App\Support\Documents\DetailReturnContext::resolveRedirectUrl(
+            $returnContext,
+            'sale',
+            route('sales.index')
+        );
+
+        return redirect()->to($redirectUrl);
     }
 
     public function edit($sale_id, SalePayment $salePayment) {
@@ -131,7 +138,14 @@ class SalePaymentsController extends Controller
 
         toast('Catatan pembayaran berhasil diperbarui!', 'info');
 
-        return redirect()->route('sales.show', $sale);
+        $returnContext = \App\Support\Documents\DetailReturnContext::fromRequest($request);
+        $redirectUrl = \App\Support\Documents\DetailReturnContext::resolveRedirectUrl(
+            $returnContext,
+            'sale',
+            route('sales.show', $sale)
+        );
+
+        return redirect()->to($redirectUrl);
     }
 
     public function destroy(SalePayment $salePayment) {
@@ -180,10 +194,11 @@ class SalePaymentsController extends Controller
 
     private function ensureSaleBelongsToCurrentSetting(Sale $sale): void
     {
-        $currentSettingId = session('setting_id');
-
-        if (! is_null($currentSettingId) && (int) $sale->setting_id !== (int) $currentSettingId) {
-            abort(404);
+        $user = auth()->user();
+        if ($user && app(\App\Support\Documents\DocumentBusinessAuthority::class)->canAccessBusiness($user, (int) $sale->setting_id)) {
+            return;
         }
+
+        abort(404);
     }
 }

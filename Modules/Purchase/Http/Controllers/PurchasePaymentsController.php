@@ -84,7 +84,13 @@ class PurchasePaymentsController extends Controller
         );
 
         toast('Pembayaran berhasil dibuat!', 'success');
-        return redirect()->route('purchases.show', $purchase);
+        $returnContext = \App\Support\Documents\DetailReturnContext::fromRequest($request);
+        $redirectUrl = \App\Support\Documents\DetailReturnContext::resolveRedirectUrl(
+            $returnContext,
+            'purchase',
+            route('purchases.show', $purchase)
+        );
+        return redirect()->to($redirectUrl);
     }
 
 
@@ -134,7 +140,14 @@ class PurchasePaymentsController extends Controller
 
         toast('Catatan pembayaran pembelian berhasil diperbarui!', 'info');
 
-        return redirect()->route('purchases.show', $purchase);
+        $returnContext = \App\Support\Documents\DetailReturnContext::fromRequest($request);
+        $redirectUrl = \App\Support\Documents\DetailReturnContext::resolveRedirectUrl(
+            $returnContext,
+            'purchase',
+            route('purchases.show', $purchase)
+        );
+
+        return redirect()->to($redirectUrl);
     }
 
 
@@ -278,10 +291,11 @@ class PurchasePaymentsController extends Controller
 
     private function ensurePurchaseBelongsToCurrentSetting(Purchase $purchase): void
     {
-        $currentSettingId = session('setting_id');
-
-        if (! is_null($currentSettingId) && (int) $purchase->setting_id !== (int) $currentSettingId) {
-            abort(404);
+        $user = auth()->user();
+        if ($user && app(\App\Support\Documents\DocumentBusinessAuthority::class)->canAccessBusiness($user, (int) $purchase->setting_id)) {
+            return;
         }
+
+        abort(404);
     }
 }

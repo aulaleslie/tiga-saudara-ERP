@@ -4,12 +4,18 @@
 
 @section('title', 'Purchases Details')
 
+@php
+    $effectiveDetailContext = $detailContext ?? ((isset($globalMode) && $globalMode) ? 'global_payment' : 'scoped');
+    $backUrl = $effectiveDetailContext === 'global_payment'
+        ? route('purchases.global-payments.index', !empty($projectionProductId) ? ['projection_product_id' => $projectionProductId] : [])
+        : (\Illuminate\Support\Facades\Gate::allows('purchases.access') ? route('purchases.index') : route('home'));
+@endphp
 @section('breadcrumb')
     <ol class="breadcrumb border-0 m-0">
         <li class="breadcrumb-item"><a href="{{ route('home') }}">Beranda</a></li>
-        @if(isset($globalMode) && $globalMode)
+        @if($effectiveDetailContext === 'global_payment')
             <li class="breadcrumb-item"><a href="{{ route('purchases.global-payments.index', !empty($projectionProductId) ? ['projection_product_id' => $projectionProductId] : []) }}">Pembayaran Pembelian Global</a></li>
-        @else
+        @elseif(\Illuminate\Support\Facades\Gate::allows('purchases.access'))
             <li class="breadcrumb-item"><a href="{{ route('purchases.index') }}">Pembelian</a></li>
         @endif
         <li class="breadcrumb-item active">Rincian</li>
@@ -37,36 +43,137 @@
                             <i class="bi bi-file-earmark-text"></i> Cetak Pesanan Pembelian
                         </a>
 
-                        @if(!(isset($globalMode) && $globalMode))
-                            @can('purchases.create')
-                                <a class="btn btn-sm btn-outline-secondary mfe-1 d-print-none"
-                                   href="{{ route('purchases.create', ['duplicate' => $purchase->id]) }}">
-                                    <i class="bi bi-files"></i> Duplikat
-                                </a>
-                            @endcan
-                            @php
-                                // Mirrors PurchaseController::edit(): purchases.update, a non-NONE edit mode
-                                // (which covers purchases.approved.edit and consignment billing), and no
-                                // PENDING receival for full editing.
-                                $headerEditMode = $purchase->resolveEditMode();
-                                $canEditFromHeader = Gate::allows('purchases.update')
-                                    && $headerEditMode !== Purchase::EDIT_MODE_NONE
-                                    && !($headerEditMode === Purchase::EDIT_MODE_FULL
-                                        && $purchase->receivedNotes()->where('status', \Modules\Purchase\Entities\ReceivedNote::STATUS_PENDING)->exists());
-                            @endphp
-                            @if($canEditFromHeader)
-                                <a class="btn btn-sm btn-primary mfe-1 d-print-none" id="purchase-header-edit"
-                                   href="{{ route('purchases.edit', $purchase->id) }}">
-                                    @if($headerEditMode === Purchase::EDIT_MODE_MONETARY_ONLY)
-                                        <i class="bi bi-pencil-square"></i> Ubah Nilai (Moneter)
-                                    @else
-                                        <i class="bi bi-pencil"></i> Ubah
-                                    @endif
-                                </a>
-                            @endif
+                        @php
+                            $purchaseActions = $detailActions ?? app(\Modules\Purchase\Support\PurchaseDetailActionResolver::class)->resolve(auth()->user(), $purchase, $effectiveDetailContext);
+                            $purchaseReturnParams = \App\Support\Documents\DetailReturnContext::params('purchase', $purchase->id, $effectiveDetailContext);
+                        @endphp
+
+                        @if($purchaseActions['can_duplicate'])
+                            <a class="btn btn-sm btn-outline-secondary mfe-1 d-print-none"
+                               href="{{ route('purchases.create', ['duplicate' => $purchase->id]) }}">
+                                <i class="bi bi-files"></i> Duplikat
+                            </a>
                         @endif
-                        <a class="btn btn-sm btn-info {{ (isset($globalMode) && $globalMode) ? 'mfs-auto' : '' }} mfe-1 d-print-none"
-                           href="{{ (isset($globalMode) && $globalMode) ? route('purchases.global-payments.index', !empty($projectionProductId) ? ['projection_product_id' => $projectionProductId] : []) : route('purchases.index') }}">
+
+                        @if($purchaseActions['can_edit'] && $purchaseActions['edit_url'])
+                            <a class="btn btn-sm btn-primary mfe-1 d-print-none" id="purchase-header-edit"
+                               href="{{ $purchaseActions['edit_url'] }}">
+                                @if($purchaseActions['edit_mode'] === Purchase::EDIT_MODE_MONETARY_ONLY)
+                                    <i class="bi bi-pencil-square"></i> Ubah Nilai (Moneter)
+                                @else
+                                    <i class="bi bi-pencil"></i> Ubah
+                                @endif
+                            </a>
+                        @endif
+
+                        @if($purchaseActions['can_return_to_draft'])
+                            <form method="POST" action="{{ route('purchases.updateStatus', $purchase->id) }}" class="d-inline mfe-1 d-print-none">
+                                @csrf
+                                @method('PATCH')
+                                <input type="hidden" name="status" value="DRAFTED">
+                                <input type="hidden" name="return_doc_type" value="purchase">
+                                <input type="hidden" name="return_doc_id" value="{{ $purchase->id }}">
+                                <input type="hidden" name="return_context" value="{{ $effectiveDetailContext }}">
+                                <button type="submit" class="btn btn-sm btn-info">
+                                    <i class="bi bi-arrow-counterclockwise"></i> Perbaiki (Draft)
+                                </button>
+                            </form>
+                        @endif
+
+                        @if($purchaseActions['can_submit_approval'])
+                            <form method="POST" action="{{ route('purchases.updateStatus', $purchase->id) }}" class="d-inline mfe-1 d-print-none">
+                                @csrf
+                                @method('PATCH')
+                                <input type="hidden" name="status" value="WAITING_APPROVAL">
+                                <input type="hidden" name="return_doc_type" value="purchase">
+                                <input type="hidden" name="return_doc_id" value="{{ $purchase->id }}">
+                                <input type="hidden" name="return_context" value="{{ $effectiveDetailContext }}">
+                                <button type="submit" class="btn btn-sm btn-warning">
+                                    <i class="bi bi-send"></i> Kirim untuk Persetujuan
+                                </button>
+                            </form>
+                        @endif
+
+                        @if($purchaseActions['can_approve'])
+                            <form method="POST" action="{{ route('purchases.updateStatus', $purchase->id) }}" class="d-inline mfe-1 d-print-none">
+                                @csrf
+                                @method('PATCH')
+                                <input type="hidden" name="status" value="APPROVED">
+                                <input type="hidden" name="return_doc_type" value="purchase">
+                                <input type="hidden" name="return_doc_id" value="{{ $purchase->id }}">
+                                <input type="hidden" name="return_context" value="{{ $effectiveDetailContext }}">
+                                <button type="submit" class="btn btn-sm btn-success">
+                                    <i class="bi bi-check-circle"></i> Setuju
+                                </button>
+                            </form>
+                        @endif
+
+                        @if($purchaseActions['can_reject'])
+                            <form method="POST" action="{{ route('purchases.updateStatus', $purchase->id) }}" class="d-inline mfe-1 d-print-none">
+                                @csrf
+                                @method('PATCH')
+                                <input type="hidden" name="status" value="REJECTED">
+                                <input type="hidden" name="return_doc_type" value="purchase">
+                                <input type="hidden" name="return_doc_id" value="{{ $purchase->id }}">
+                                <input type="hidden" name="return_context" value="{{ $effectiveDetailContext }}">
+                                <button type="submit" class="btn btn-sm btn-danger">
+                                    <i class="bi bi-x-circle"></i> Tolak
+                                </button>
+                            </form>
+                        @endif
+
+                        @if($purchaseActions['can_receive'])
+                            <a class="btn btn-sm btn-primary mfe-1 d-print-none"
+                               href="{{ route('purchases.receive', array_merge(['purchase' => $purchase->id], $purchaseReturnParams)) }}">
+                                <i class="bi bi-box-arrow-in-down"></i> Menerima
+                            </a>
+                        @endif
+
+                        @if($purchaseActions['can_correct'])
+                            <a class="btn btn-sm btn-warning mfe-1 d-print-none"
+                               href="{{ route('purchases.correction.edit', array_merge(['purchase' => $purchase->id], $purchaseReturnParams)) }}">
+                                <i class="bi bi-pencil-square"></i> Koreksi Penerimaan
+                            </a>
+                        @endif
+
+                        @if($purchaseActions['can_global_payment_create'])
+                            <a class="btn btn-sm btn-success mfe-1 d-print-none"
+                               href="{{ route('purchases.global-payments.create', array_merge(['supplier' => $purchase->supplier_id, 'purchase_id' => $purchase->id], $purchaseReturnParams)) }}">
+                                <i class="bi bi-cash-coin"></i> Tambah Pembayaran
+                            </a>
+                        @elseif($purchaseActions['can_add_payment'])
+                            <a class="btn btn-sm btn-success mfe-1 d-print-none"
+                               href="{{ route('purchase-payments.create', array_merge(['purchase_id' => $purchase->id], $purchaseReturnParams)) }}">
+                                <i class="bi bi-plus-circle-dotted"></i> Buat Pembayaran
+                            </a>
+                        @endif
+
+                        @if($purchaseActions['can_archive'])
+                            <form method="POST" action="{{ route('purchases.archive', $purchase->id) }}" class="d-inline mfe-1 d-print-none"
+                                  onsubmit="return confirm('Anda Yakin untuk Mengarsipkan?');">
+                                @csrf
+                                @method('PUT')
+                                <input type="hidden" name="return_context" value="{{ $effectiveDetailContext }}">
+                                <button type="submit" class="btn btn-sm btn-outline-warning">
+                                    <i class="bi bi-archive"></i> Arsipkan
+                                </button>
+                            </form>
+                        @endif
+
+                        @if($purchaseActions['can_delete'])
+                            <form method="POST" action="{{ route('purchases.destroy', $purchase->id) }}" class="d-inline mfe-1 d-print-none"
+                                  onsubmit="return confirm('Anda Yakin untuk Menghapus? Data akan Terhapus Permanen!');">
+                                @csrf
+                                @method('DELETE')
+                                <input type="hidden" name="return_context" value="{{ $effectiveDetailContext }}">
+                                <button type="submit" class="btn btn-sm btn-outline-danger">
+                                    <i class="bi bi-trash"></i> Hapus
+                                </button>
+                            </form>
+                        @endif
+
+                        <a class="btn btn-sm btn-info mfe-1 d-print-none"
+                           href="{{ $backUrl }}">
                             <i class="bi bi-back"></i> Kembali
                         </a>
                     </div>
@@ -370,7 +477,7 @@
                             <div class="col-sm-12">
                                 <h5 class="mb-2 border-bottom pb-2">Lampiran:</h5>
                                 @can('purchases.update')
-                                    @if(!$purchase->isArchived() && !(isset($globalMode) && $globalMode))
+                                    @if($purchaseActions['can_manage_attachments'])
                                         <form action="{{ route('purchases.attachments.store', $purchase->id) }}"
                                           method="POST"
                                           enctype="multipart/form-data"
@@ -441,7 +548,7 @@
                                                         Download
                                                     </a>
                                                     @can('purchases.update')
-                                                        @if(!$purchase->isArchived() && !(isset($globalMode) && $globalMode))
+                                                        @if($purchaseActions['can_manage_attachments'])
                                                             <form method="POST"
                                                                   action="{{ route('purchases.attachments.destroy', [$purchase->id, $media->id]) }}"
                                                                   onsubmit="return confirm('Hapus lampiran ini?');"
@@ -466,8 +573,7 @@
                                     <div class="card-body">
                                         @php
                                             $cancellableReceivalCount = $receivedNotes->filter(fn ($note) => $note->isApproved() || $note->isPending())->count();
-                                            $canCancelReceivals = Gate::allows('purchases.receive.cancel')
-                                                && !(isset($globalMode) && $globalMode)
+                                            $canCancelReceivals = app(\App\Support\Documents\DocumentBusinessAuthority::class)->canPerformPurchaseAction(auth()->user(), $purchase, 'purchases.receive.cancel')
                                                 && !$purchase->isArchived()
                                                 && !$purchase->isConsignmentBilling()
                                                 && $cancellableReceivalCount > 0;
@@ -677,15 +783,15 @@
                                         <div class="d-flex justify-content-between align-items-center mb-3">
                                             <h4 class="mb-0">Pembayaran</h4>
                                             @if(empty($projectionProductId))
-                                            @can('purchasePayments.create')
-                                                @if($purchase->status === Purchase::STATUS_RECEIVED || $purchase->status === Purchase::STATUS_RECEIVED_PARTIALLY)
-                                                    @if((isset($globalMode) && $globalMode ? $purchase->live_due_amount : $purchase->due_amount) > 0)
-                                                        <a href="{{ isset($globalMode) && $globalMode ? route('purchases.global-payments.create', ['supplier' => $purchase->supplier_id, 'purchase_id' => $purchase->id]) : route('purchase-payments.create', $purchase->id) }}" class="btn btn-primary btn-sm">
-                                                            Tambah Pembayaran <i class="bi bi-plus"></i>
-                                                        </a>
-                                                    @endif
+                                                @if($purchaseActions['can_global_payment_create'])
+                                                    <a href="{{ route('purchases.global-payments.create', array_merge(['supplier' => $purchase->supplier_id, 'purchase_id' => $purchase->id], $purchaseReturnParams)) }}" class="btn btn-primary btn-sm">
+                                                        Tambah Pembayaran <i class="bi bi-plus"></i>
+                                                    </a>
+                                                @elseif($purchaseActions['can_add_payment'])
+                                                    <a href="{{ route('purchase-payments.create', array_merge(['purchase_id' => $purchase->id], $purchaseReturnParams)) }}" class="btn btn-primary btn-sm">
+                                                        Tambah Pembayaran <i class="bi bi-plus"></i>
+                                                    </a>
                                                 @endif
-                                            @endcan
                                             @endif
                                         </div>
                                         <div class="table-responsive">
@@ -723,7 +829,7 @@
                                         <i class="bi bi-pencil-square mr-2"></i> Ubah Nilai (Moneter)
                                     </a>
                                 @endif
-                                @include('partials.date-adjustment-modal', ['document' => $purchase, 'globalMode' => true])
+                                @include('partials.date-adjustment-modal', ['document' => $purchase, 'globalMode' => $effectiveDetailContext === 'global_payment'])
                             @else
                                 @if ($purchase->status === Purchase::STATUS_DRAFTED)
                                     <form method="POST" action="{{ route('purchases.updateStatus', $purchase->id) }}" class="d-inline">
@@ -1019,7 +1125,7 @@
                 processing: true,
                 serverSide: true,
                 ajax: {
-                    url: '{{ isset($globalMode) && $globalMode ? route("datatable.global_purchase_payments", ":purchase_id") : route("datatable.purchase_payments", ":purchase_id") }}'.replace(':purchase_id', '{{ $purchase->id }}'),
+                    url: '{{ $effectiveDetailContext === 'global_payment' ? route("datatable.global_purchase_payments", ":purchase_id") : route("datatable.purchase_payments", ":purchase_id") }}'.replace(':purchase_id', '{{ $purchase->id }}'),
                 },
                 columns: [
                     { data: 'date', name: 'date', title: 'Tanggal' },

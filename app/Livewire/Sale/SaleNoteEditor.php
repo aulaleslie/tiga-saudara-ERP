@@ -24,10 +24,7 @@ class SaleNoteEditor extends Component
         $this->globalMode = $globalMode;
 
         if ($this->globalMode) {
-            abort_if(Gate::denies('salePayments.global.access'), 403);
-            $sale = Sale::globalPaymentEligible()
-                ->whereNull('archived_at')
-                ->findOrFail($saleId);
+            $sale = $this->findSaleForGlobalMode($saleId);
         } else {
             $sale = Sale::withArchived()->findOrFail($saleId);
             $this->ensureSaleBelongsToCurrentSetting($sale);
@@ -86,7 +83,14 @@ class SaleNoteEditor extends Component
         }
 
         if ($this->globalMode) {
-            return Gate::allows('salePayments.global.access') && Gate::allows('sales.edit');
+            $user = auth()->user();
+            if (! $user) {
+                return false;
+            }
+            $isPaymentEligible = Sale::globalPaymentEligible()->whereNull('archived_at')->whereKey($sale->id)->exists();
+
+            return app(\App\Support\Documents\DocumentBusinessAuthority::class)
+                ->canEditSaleInlineMetadata($user, $sale, $isPaymentEligible);
         }
 
         return Gate::allows('sales.edit');
@@ -95,10 +99,8 @@ class SaleNoteEditor extends Component
     private function authorizeEdit(): void
     {
         if ($this->globalMode) {
-            abort_if(Gate::denies('salePayments.global.access') || Gate::denies('sales.edit'), 403);
-            $sale = Sale::globalPaymentEligible()
-                ->whereNull('archived_at')
-                ->findOrFail($this->saleId);
+            $sale = $this->findSaleForGlobalMode($this->saleId);
+            abort_unless($this->authorizeCanEdit($sale), 403);
         } else {
             abort_if(Gate::denies('sales.edit'), 403);
             $sale = Sale::withArchived()->findOrFail($this->saleId);
@@ -110,15 +112,29 @@ class SaleNoteEditor extends Component
     private function findSale(): Sale
     {
         if ($this->globalMode) {
-            return Sale::globalPaymentEligible()
-                ->whereNull('archived_at')
-                ->findOrFail($this->saleId);
+            return $this->findSaleForGlobalMode($this->saleId);
         }
 
         $sale = Sale::withArchived()->findOrFail($this->saleId);
         $this->ensureSaleBelongsToCurrentSetting($sale);
 
         return $sale;
+    }
+
+    private function findSaleForGlobalMode(int $saleId): Sale
+    {
+        $user = auth()->user();
+        $sale = Sale::withArchived()->findOrFail($saleId);
+
+        if ($user && app(\App\Support\Documents\DocumentBusinessAuthority::class)->canViewSaleGeneralGlobal($user, $sale)) {
+            return $sale;
+        }
+
+        abort_if(Gate::denies('salePayments.global.access'), 403);
+
+        return Sale::globalPaymentEligible()
+            ->whereNull('archived_at')
+            ->findOrFail($saleId);
     }
 
     private function ensureSaleBelongsToCurrentSetting(Sale $sale): void

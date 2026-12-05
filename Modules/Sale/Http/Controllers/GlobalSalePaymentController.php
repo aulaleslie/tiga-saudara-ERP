@@ -57,6 +57,7 @@ class GlobalSalePaymentController extends Controller
 
         // Load sale's actual setting for company presentation
         $setting = $sale->tenantSetting;
+        $detailActions = app(\Modules\Sale\Support\SaleDetailActionResolver::class)->resolve(auth()->user(), $sale, 'global_payment');
 
         return $dataTable
             ->with(['sale_id' => $sale->id, 'globalMode' => true])
@@ -65,7 +66,9 @@ class GlobalSalePaymentController extends Controller
                 'customer' => $customer,
                 'dispatches' => $dispatches,
                 'globalMode' => true,
-                'setting' => $setting
+                'detailContext' => 'global_payment',
+                'setting' => $setting,
+                'detailActions' => $detailActions,
             ]);
     }
 
@@ -171,7 +174,13 @@ class GlobalSalePaymentController extends Controller
             ));
 
             toast('Pembayaran Global berhasil dibuat!', 'success');
-            return redirect()->route('sales.global-payments.index');
+            $returnContext = \App\Support\Documents\DetailReturnContext::fromRequest($request);
+            $redirectUrl = \App\Support\Documents\DetailReturnContext::resolveRedirectUrl(
+                $returnContext,
+                'sale',
+                route('sales.global-payments.index')
+            );
+            return redirect()->to($redirectUrl);
         } finally {
             // Always clean up temp file after transaction completes (success or failure)
             if ($attachmentPath && file_exists($attachmentPath)) {

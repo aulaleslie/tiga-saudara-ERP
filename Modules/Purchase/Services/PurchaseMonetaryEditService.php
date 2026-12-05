@@ -53,6 +53,11 @@ class PurchaseMonetaryEditService extends AbstractMonetaryEditService
 
     protected function assertBelongsToActiveSetting(Model $document): void
     {
+        $user = auth()->user();
+        if ($user && app(\App\Support\Documents\DocumentBusinessAuthority::class)->canAccessBusiness($user, (int) $document->setting_id)) {
+            return;
+        }
+
         $currentSettingId = session('setting_id');
 
         if (! is_null($currentSettingId) && (int) $document->setting_id !== (int) $currentSettingId) {

@@ -20,6 +20,11 @@
 
         <form action="{{ route('sales.storeDispatch', $sale->id) }}" method="POST" data-store-dispatch-id="{{ $sale->id }}">
             @csrf
+            @if(old('return_doc_type', request('return_doc_type')))
+                <input type="hidden" name="return_doc_type" value="{{ old('return_doc_type', request('return_doc_type')) }}">
+                <input type="hidden" name="return_doc_id" value="{{ old('return_doc_id', request('return_doc_id')) }}">
+                <input type="hidden" name="return_context" value="{{ old('return_context', request('return_context', 'scoped')) }}">
+            @endif
             <livewire:sale.dispatch-sale-header :sale="$sale"/>
 
             <div class="card p-3">
@@ -114,7 +119,8 @@
                     body: JSON.stringify({
                         product_id: productId,
                         serial_number: serial,
-                        expected_tax_id: taxId
+                        expected_tax_id: taxId,
+                        setting_id: {{ (int) $sale->setting_id }}
                     })
                 });
 

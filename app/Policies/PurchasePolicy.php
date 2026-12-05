@@ -18,9 +18,8 @@ class PurchasePolicy
             return false;
         }
 
-        // Verify purchase belongs to user's current setting (tenant scoped)
-        $currentSettingId = session('setting_id');
-        if ($purchase->setting_id !== $currentSettingId) {
+        // Verify purchase belongs to an accessible business for this user
+        if (! app(\App\Support\Documents\DocumentBusinessAuthority::class)->canAccessBusiness($user, (int) $purchase->setting_id)) {
             return false;
         }
 
@@ -51,9 +50,8 @@ class PurchasePolicy
                 return false;
             }
         } else {
-            // Verify purchase belongs to user's current setting (tenant scoped)
-            $currentSettingId = session('setting_id');
-            if ($purchase->setting_id !== $currentSettingId) {
+            // Verify purchase belongs to an accessible business for this user
+            if (! app(\App\Support\Documents\DocumentBusinessAuthority::class)->canAccessBusiness($user, (int) $purchase->setting_id)) {
                 return false;
             }
         }
@@ -80,9 +78,8 @@ class PurchasePolicy
                 return false;
             }
         } else {
-            // Verify purchase belongs to user's current setting (tenant scoped)
-            $currentSettingId = session('setting_id');
-            if ($purchase->setting_id !== $currentSettingId) {
+            // Verify purchase belongs to an accessible business for this user
+            if (! app(\App\Support\Documents\DocumentBusinessAuthority::class)->canAccessBusiness($user, (int) $purchase->setting_id)) {
                 return false;
             }
         }

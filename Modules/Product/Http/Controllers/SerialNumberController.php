@@ -38,6 +38,7 @@ class SerialNumberController extends Controller
             'serial_number' => 'required|string|max:255',
             'location_id' => 'nullable|integer|exists:locations,id',
             'expected_tax_id' => 'nullable|integer|exists:taxes,id',
+            'setting_id' => 'nullable|integer|exists:settings,id',
         ]);
 
         $serial = ProductSerialNumber::where('product_id', $validated['product_id'])
@@ -52,7 +53,14 @@ class SerialNumberController extends Controller
             ], 200);
         }
 
-        $currentSettingId = (int) session('setting_id');
+        $targetSettingId = (int) session('setting_id');
+        if (! empty($validated['setting_id'])) {
+            $requestedSettingId = (int) $validated['setting_id'];
+            $user = auth()->user();
+            if ($user && app(\App\Support\Documents\DocumentBusinessAuthority::class)->canAccessBusiness($user, $requestedSettingId)) {
+                $targetSettingId = $requestedSettingId;
+            }
+        }
 
         if (empty($serial->location_id) || !$serial->location) {
             return response()->json([
@@ -61,7 +69,7 @@ class SerialNumberController extends Controller
             ], 200);
         }
 
-        if ($currentSettingId > 0 && (int) $serial->location->setting_id !== $currentSettingId) {
+        if ($targetSettingId > 0 && (int) $serial->location->setting_id !== $targetSettingId) {
             return response()->json([
                 'valid' => false,
                 'message' => 'Serial number berada di lokasi yang tidak valid untuk bisnis ini.',

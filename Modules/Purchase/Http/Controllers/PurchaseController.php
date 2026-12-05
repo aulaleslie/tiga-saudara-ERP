@@ -67,7 +67,7 @@ class PurchaseController extends Controller
 
         if ($request->filled('purchase_id')) {
             $purchase = Purchase::withArchived()->findOrFail($request->input('purchase_id'));
-            $this->ensurePurchaseBelongsToCurrentSetting($purchase);
+            $this->ensurePurchaseAccessibleForAction($purchase);
         }
 
         return view('purchase::receiving.filtered-index', compact('purchase'));
@@ -332,7 +332,25 @@ class PurchaseController extends Controller
 
         $this->ensurePurchaseBelongsToCurrentSetting($purchase);
 
+        return $this->renderPurchaseDetail($purchase, $dataTable, false, 'scoped');
+    }
+
+    public function showGlobal($purchase_id, PurchasePaymentsDataTable $dataTable)
+    {
+        $purchase = Purchase::withArchived()->findOrFail($purchase_id);
+
+        abort_unless(
+            app(\App\Support\Documents\DocumentBusinessAuthority::class)->canViewPurchaseGeneralGlobal(auth()->user(), $purchase),
+            403
+        );
+
+        return $this->renderPurchaseDetail($purchase, $dataTable, true, 'global');
+    }
+
+    private function renderPurchaseDetail(Purchase $purchase, PurchasePaymentsDataTable $dataTable, bool $globalMode, string $detailContext)
+    {
         $purchase->load([
+            'tags',
             'reportingDateAudits.actor',
             'dueDateAudits.actor',
             'consignmentBillingConfirmation',
@@ -376,14 +394,17 @@ class PurchaseController extends Controller
         $normBatches = app(\Modules\Purchase\Services\PurchaseNormalizationHistoryQueryService::class)
             ->getExecutedBatchesForPurchase($purchase);
 
-        return $dataTable->with(['purchase_id' => $purchase->id])
-            ->render('purchase::show', compact('purchase', 'supplier', 'receivedNotes', 'normBatches'));
+        $setting = \Modules\Setting\Entities\Setting::find($purchase->setting_id);
+        $detailActions = app(\Modules\Purchase\Support\PurchaseDetailActionResolver::class)->resolve(auth()->user(), $purchase, $detailContext);
+
+        return $dataTable->with(['purchase_id' => $purchase->id, 'globalMode' => $globalMode])
+            ->render('purchase::show', compact('purchase', 'supplier', 'receivedNotes', 'normBatches', 'globalMode', 'detailContext', 'setting', 'detailActions'));
     }
 
     public function storeAttachments(Request $request, Purchase $purchase): RedirectResponse
     {
         abort_if(Gate::denies('purchases.update'), 403);
-        $this->ensurePurchaseBelongsToCurrentSetting($purchase);
+        $this->ensurePurchaseAccessibleForAction($purchase);
 
         $service = app(PurchaseAttachmentService::class);
         $prepared = [];
@@ -431,7 +452,7 @@ class PurchaseController extends Controller
     public function destroyAttachment(Purchase $purchase, Media $media): RedirectResponse
     {
         abort_if(Gate::denies('purchases.update'), 403);
-        $this->ensurePurchaseBelongsToCurrentSetting($purchase);
+        $this->ensurePurchaseAccessibleForAction($purchase);
 
         if ($media->collection_name !== 'attachments' || $media->model_id !== $purchase->id || $media->model_type !== Purchase::class) {
             abort(404);
@@ -447,7 +468,7 @@ class PurchaseController extends Controller
     {
         abort_if(Gate::denies('purchases.update'), 403);
 
-        $this->ensurePurchaseBelongsToCurrentSetting($purchase);
+        $this->ensurePurchaseAccessibleForAction($purchase);
 
         $editMode = $purchase->resolveEditMode();
 
@@ -546,7 +567,7 @@ class PurchaseController extends Controller
     public function update(UpdatePurchaseRequest $request, Purchase $purchase)
     {
         abort_if(Gate::denies('purchases.update'), 403);
-        $this->ensurePurchaseBelongsToCurrentSetting($purchase);
+        $this->ensurePurchaseAccessibleForAction($purchase);
         PurchaseSourceGuard::assertCommercialEditAllowed($purchase);
 
         $editMode = $purchase->resolveEditMode();
@@ -594,8 +615,8 @@ class PurchaseController extends Controller
                 abort(422, 'Pembelian memiliki penerimaan barang berstatus PENDING. Selesaikan atau batalkan penerimaan tersebut terlebih dahulu sebelum mengubah pesanan.');
             }
 
-            $isPkp = (bool) (Setting::query()->whereKey((int) session('setting_id'))->value('is_pkp') ?? false);
-            $setting_id = $lockedPurchase->setting_id ?: session('setting_id');
+            $setting_id = (int) ($lockedPurchase->setting_id ?: session('setting_id'));
+            $isPkp = (bool) (Setting::query()->whereKey($setting_id)->value('is_pkp') ?? false);
             $normalizedPurchase = app(PurchaseNormalizer::class)->normalize([
                 'tax_id' => $request->tax_id ?? $lockedPurchase->tax_id,
                 'tax_percentage' => $request->tax_percentage ?? $lockedPurchase->tax_percentage,
@@ -691,7 +712,7 @@ class PurchaseController extends Controller
     {
         abort_if(Gate::denies('purchases.delete'), 403);
 
-        $this->ensurePurchaseBelongsToCurrentSetting($purchase);
+        $this->ensurePurchaseAccessibleForAction($purchase);
 
         \Modules\Purchase\Services\PurchaseSourceGuard::assertDeletionAllowed($purchase);
 
@@ -711,14 +732,14 @@ class PurchaseController extends Controller
 
         toast('Pembelian Dihapus!', 'warning');
 
-        return redirect()->route('purchases.index');
+        return redirect()->to(\App\Support\Documents\DetailReturnContext::fallbackListUrl('purchase', request('return_context', 'scoped')));
     }
 
     public function archive(Purchase $purchase): RedirectResponse
     {
         abort_if(Gate::denies('purchases.archive'), 403);
 
-        $this->ensurePurchaseBelongsToCurrentSetting($purchase);
+        $this->ensurePurchaseAccessibleForAction($purchase);
 
         \Modules\Purchase\Services\PurchaseSourceGuard::assertDeletionAllowed($purchase);
 
@@ -734,12 +755,12 @@ class PurchaseController extends Controller
 
         toast('Pembelian Diarsipkan!', 'info');
 
-        return redirect()->route('purchases.index');
+        return redirect()->to(\App\Support\Documents\DetailReturnContext::fallbackListUrl('purchase', request('return_context', 'scoped')));
     }
 
     public function updateStatus(Request $request, Purchase $purchase): RedirectResponse
     {
-        $this->ensurePurchaseBelongsToCurrentSetting($purchase);
+        $this->ensurePurchaseAccessibleForAction($purchase);
 
         $validated = $request->validate([
             'status' => 'required|string|in:' . implode(',', [
@@ -786,10 +807,10 @@ class PurchaseController extends Controller
     {
         abort_if(Gate::denies('purchases.receive'), 403);
 
-        $this->ensurePurchaseBelongsToCurrentSetting($purchase);
+        $this->ensurePurchaseAccessibleForAction($purchase);
         PurchaseSourceGuard::assertReceivingAllowed($purchase);
 
-        $currentSettingId = session('setting_id');
+        $currentSettingId = (int) $purchase->setting_id;
 
 
         // Received-to-date and remaining, both canonical. Only APPROVED notes count:
@@ -811,7 +832,7 @@ class PurchaseController extends Controller
     {
         abort_if(Gate::denies('purchases.receive'), 403);
 
-        $this->ensurePurchaseBelongsToCurrentSetting($purchase);
+        $this->ensurePurchaseAccessibleForAction($purchase);
         PurchaseSourceGuard::assertReceivingAllowed($purchase);
 
         // The set of detail ids that legitimately belong to this Purchase. Every
@@ -1037,7 +1058,14 @@ class PurchaseController extends Controller
             });
 
             toast('Penerimaan berhasil disimpan dan menunggu persetujuan.', 'success');
-            return redirect()->route('purchases.receiving.index')->with('message', 'Penerimaan berhasil disimpan. Menunggu persetujuan.');
+            $returnContext = \App\Support\Documents\DetailReturnContext::fromRequest($request);
+            $redirectUrl = \App\Support\Documents\DetailReturnContext::resolveRedirectUrl(
+                $returnContext,
+                'purchase',
+                route('purchases.receiving.index')
+            );
+
+            return redirect()->to($redirectUrl)->with('message', 'Penerimaan berhasil disimpan. Menunggu persetujuan.');
         } catch (\Illuminate\Database\QueryException $e) {
             if ($this->isDuplicateExternalDeliveryNumberException($e)) {
                 return redirect()->back()->withErrors([
@@ -1093,7 +1121,7 @@ class PurchaseController extends Controller
         abort_if(Gate::denies('purchases.receive.access'), 403);
 
         $purchase = Purchase::withArchived()->findOrFail($purchase_id);
-        $this->ensurePurchaseBelongsToCurrentSetting($purchase);
+        $this->ensurePurchaseAccessibleForAction($purchase);
 
         $receivedNotes = ReceivedNote::where('po_id', $purchase->id)
             ->with([
@@ -1117,6 +1145,14 @@ class PurchaseController extends Controller
 
         if (! is_null($currentSettingId) && (int) $purchase->setting_id !== (int) $currentSettingId) {
             abort(404);
+        }
+    }
+
+    private function ensurePurchaseAccessibleForAction(Purchase $purchase): void
+    {
+        $user = auth()->user();
+        if (! $user || ! app(\App\Support\Documents\DocumentBusinessAuthority::class)->canAccessBusiness($user, (int) $purchase->setting_id)) {
+            abort(403);
         }
     }
 
@@ -1445,7 +1481,7 @@ class PurchaseController extends Controller
                             // Insert Transaction Log
                             Transaction::create([
                                 'product_id' => $purchaseDetail->product_id,
-                                'setting_id' => session('setting_id'),
+                                'setting_id' => $purchase->setting_id ?: session('setting_id'),
                                 'quantity' => $receivedQuantity,
                                 'current_quantity' => $after_quantity_for_setting,
                                 'broken_quantity' => 0,
@@ -1676,7 +1712,7 @@ class PurchaseController extends Controller
     public function previewReceivingCompletion(Purchase $purchase)
     {
         abort_if(Gate::denies('purchases.receive.complete_shortfall'), 403);
-        $this->ensurePurchaseBelongsToCurrentSetting($purchase);
+        $this->ensurePurchaseAccessibleForAction($purchase);
 
         try {
             $preview = app(PurchaseReceivingCompletionService::class)->preview($purchase);
@@ -1689,7 +1725,7 @@ class PurchaseController extends Controller
     public function submitReceivingCompletion(Request $request, Purchase $purchase)
     {
         abort_if(Gate::denies('purchases.receive.complete_shortfall'), 403);
-        $this->ensurePurchaseBelongsToCurrentSetting($purchase);
+        $this->ensurePurchaseAccessibleForAction($purchase);
 
         $validated = $request->validate([
             'reason' => 'required|string|max:1000',
@@ -1730,13 +1766,13 @@ class PurchaseController extends Controller
     public function previewReceivalCancellation(Purchase $purchase)
     {
         abort_if(Gate::denies('purchases.receive.cancel'), 403);
-        $this->ensurePurchaseBelongsToCurrentSetting($purchase);
+        $this->ensurePurchaseAccessibleForAction($purchase);
 
         try {
             $preview = app(\Modules\Purchase\Services\PurchaseReceivalCancellationEligibilityService::class)->preview(
                 $purchase,
                 request('reason'),
-                (int) session('setting_id')
+                (int) $purchase->setting_id
             );
 
             $summarizeNote = fn (ReceivedNote $note) => [
@@ -1779,7 +1815,7 @@ class PurchaseController extends Controller
     public function cancelReceivings(Request $request, Purchase $purchase)
     {
         abort_if(Gate::denies('purchases.receive.cancel'), 403);
-        $this->ensurePurchaseBelongsToCurrentSetting($purchase);
+        $this->ensurePurchaseAccessibleForAction($purchase);
 
         $validated = $request->validate([
             'reason' => 'required|string|min:3|max:1000',
@@ -1793,7 +1829,7 @@ class PurchaseController extends Controller
                 $purchase,
                 $validated['reason'],
                 auth()->user(),
-                (int) session('setting_id')
+                (int) $purchase->setting_id
             );
 
             $message = "{$cancellations->count()} penerimaan berhasil dibatalkan. Pembelian kembali berstatus Disetujui.";
@@ -1807,7 +1843,7 @@ class PurchaseController extends Controller
             }
 
             toast($message, 'success');
-            return redirect()->route('purchases.show', $purchase);
+            return redirect()->to(\Modules\Purchase\Support\PurchaseSaveRedirect::url($purchase));
         } catch (\Illuminate\Database\QueryException $e) {
             // Never expose SQL or schema details to users
             report($e);

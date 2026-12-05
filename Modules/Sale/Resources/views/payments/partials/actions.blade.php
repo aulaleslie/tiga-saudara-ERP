@@ -9,7 +9,8 @@
 @else
     <!-- Normal mode: detail and direct delete actions -->
     @can('salePayments.access')
-        <a href="{{ route('sale-payments.edit', [$data->sale->id, $data->id]) }}" class="btn btn-info btn-sm" title="Lihat Detail Pembayaran">
+        @php($editReturnContext = ((int) $data->sale->setting_id === (int) session('setting_id')) ? 'scoped' : 'global')
+        <a href="{{ route('sale-payments.edit', array_merge(['sale_id' => $data->sale->id, 'salePayment' => $data->id], \App\Support\Documents\DetailReturnContext::params('sale', $data->sale->id, $editReturnContext))) }}" class="btn btn-info btn-sm" title="Lihat Detail Pembayaran">
             <i class="bi bi-eye"></i>
         </a>
     @endcan

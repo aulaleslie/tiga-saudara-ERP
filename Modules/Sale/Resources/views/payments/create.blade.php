@@ -15,6 +15,11 @@
     <div class="container-fluid">
         <form id="payment-form" action="{{ route('sale-payments.store') }}" method="POST">
             @csrf
+            @if(old('return_doc_type', request('return_doc_type')))
+                <input type="hidden" name="return_doc_type" value="{{ old('return_doc_type', request('return_doc_type')) }}">
+                <input type="hidden" name="return_doc_id" value="{{ old('return_doc_id', request('return_doc_id')) }}">
+                <input type="hidden" name="return_context" value="{{ old('return_context', request('return_context', 'scoped')) }}">
+            @endif
             <div class="row">
                 <div class="col-lg-12">
                     @include('utils.alerts')

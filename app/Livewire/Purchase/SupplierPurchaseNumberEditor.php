@@ -25,10 +25,7 @@ class SupplierPurchaseNumberEditor extends Component
         $this->globalMode = $globalMode;
 
         if ($this->globalMode) {
-            abort_if(Gate::denies('purchasePayments.global.access'), 403);
-            $purchase = Purchase::globalPaymentEligible()
-                ->whereNull('archived_at')
-                ->findOrFail($purchaseId);
+            $purchase = $this->findPurchaseForGlobalMode($purchaseId);
         } else {
             $purchase = Purchase::withArchived()->findOrFail($purchaseId);
             $this->ensurePurchaseBelongsToCurrentSetting($purchase);
@@ -95,7 +92,14 @@ class SupplierPurchaseNumberEditor extends Component
         }
 
         if ($this->globalMode) {
-            return Gate::allows('purchasePayments.global.access') && Gate::allows('purchases.update');
+            $user = auth()->user();
+            if (! $user) {
+                return false;
+            }
+            $isPaymentEligible = Purchase::globalPaymentEligible()->whereNull('archived_at')->whereKey($purchase->id)->exists();
+
+            return app(\App\Support\Documents\DocumentBusinessAuthority::class)
+                ->canEditPurchaseInlineMetadata($user, $purchase, $isPaymentEligible);
         }
 
         return Gate::allows('purchases.update');
@@ -104,10 +108,8 @@ class SupplierPurchaseNumberEditor extends Component
     private function authorizeEdit(): void
     {
         if ($this->globalMode) {
-            abort_if(Gate::denies('purchasePayments.global.access') || Gate::denies('purchases.update'), 403);
-            $purchase = Purchase::globalPaymentEligible()
-                ->whereNull('archived_at')
-                ->findOrFail($this->purchaseId);
+            $purchase = $this->findPurchaseForGlobalMode($this->purchaseId);
+            abort_unless($this->authorizeCanEdit($purchase), 403);
         } else {
             abort_if(Gate::denies('purchases.update'), 403);
             $purchase = Purchase::withArchived()->findOrFail($this->purchaseId);
@@ -119,15 +121,29 @@ class SupplierPurchaseNumberEditor extends Component
     private function findPurchase(): Purchase
     {
         if ($this->globalMode) {
-            return Purchase::globalPaymentEligible()
-                ->whereNull('archived_at')
-                ->findOrFail($this->purchaseId);
+            return $this->findPurchaseForGlobalMode($this->purchaseId);
         }
 
         $purchase = Purchase::withArchived()->findOrFail($this->purchaseId);
         $this->ensurePurchaseBelongsToCurrentSetting($purchase);
 
         return $purchase;
+    }
+
+    private function findPurchaseForGlobalMode(int $purchaseId): Purchase
+    {
+        $user = auth()->user();
+        $purchase = Purchase::withArchived()->findOrFail($purchaseId);
+
+        if ($user && app(\App\Support\Documents\DocumentBusinessAuthority::class)->canViewPurchaseGeneralGlobal($user, $purchase)) {
+            return $purchase;
+        }
+
+        abort_if(Gate::denies('purchasePayments.global.access'), 403);
+
+        return Purchase::globalPaymentEligible()
+            ->whereNull('archived_at')
+            ->findOrFail($purchaseId);
     }
 
     private function ensurePurchaseBelongsToCurrentSetting(Purchase $purchase): void

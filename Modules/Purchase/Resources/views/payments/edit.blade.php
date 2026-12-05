@@ -95,6 +95,11 @@
                             @if($purchasePayment->isActive() && !$purchase->isArchived())
                                 <form action="{{ route('purchase-payments.update', $purchasePayment) }}" method="POST">
                                     @csrf
+                                    @if(old('return_doc_type', request('return_doc_type')))
+                                        <input type="hidden" name="return_doc_type" value="{{ old('return_doc_type', request('return_doc_type')) }}">
+                                        <input type="hidden" name="return_doc_id" value="{{ old('return_doc_id', request('return_doc_id')) }}">
+                                        <input type="hidden" name="return_context" value="{{ old('return_context', request('return_context', 'scoped')) }}">
+                                    @endif
                                     @method('patch')
                                     <div class="form-group">
                                         <label for="note">Catatan</label>

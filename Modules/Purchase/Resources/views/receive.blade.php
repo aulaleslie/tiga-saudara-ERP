@@ -42,18 +42,24 @@
                         <!-- Supplier Delivery Order Number -->
                         <form action="{{ route('purchases.storeReceive', $purchase->id) }}" method="POST">
                             @csrf
+                            @if(old('return_doc_type', request('return_doc_type')))
+                                <input type="hidden" name="return_doc_type" value="{{ old('return_doc_type', request('return_doc_type')) }}">
+                                <input type="hidden" name="return_doc_id" value="{{ old('return_doc_id', request('return_doc_id')) }}">
+                                <input type="hidden" name="return_context" value="{{ old('return_context', request('return_context', 'scoped')) }}">
+                            @endif
                             <div class="row mb-3">
                                 <div class="col-sm-6">
                                     <label for="location_id">Lokasi</label>
                                     @livewire('modules.setting.location-search-dropdown', [
                                         'selected' => old('location_id'),
+                                        'selectedSettingId' => $purchase->setting_id,
                                         'name' => 'location_id',
                                         'placeholder' => 'Pilih lokasi standar...',
                                         'allowCreate' => true,
                                         'consignmentFilter' => 'standard',
                                         'error' => $errors->first('location_id')
                                     ])
-                                    @livewire('modules.setting.modals.location-quick-add-modal')
+                                    @livewire('modules.setting.modals.location-quick-add-modal', ['selectedSettingId' => $purchase->setting_id])
                                 </div>
                                 <div class="col-sm-6">
                                     <label for="external_delivery_number">Nomor Surat Jalan Supplier</label>

@@ -87,6 +87,10 @@ Route::group(['middleware' => ['auth', 'role.setting']], function () {
     Route::post('/purchases/{purchase}/reporting-date', [PurchaseReportingDateController::class, 'store'])->name('purchases.reporting-date.store');
     Route::delete('/purchases/{purchase}/reporting-date', [PurchaseReportingDateController::class, 'destroy'])->name('purchases.reporting-date.destroy');
 
+    // General Global Purchase Detail (cross-business lifecycle inspection, independent of payment eligibility)
+    Route::get('/purchases/global/{purchase_id}', [PurchaseController::class, 'showGlobal'])
+        ->name('purchases.global.show');
+
     // Global Purchase Payments
     Route::group(['middleware' => ['can:purchasePayments.global.access']], function () {
         Route::get('/purchases/global-payments', [GlobalPurchasePaymentController::class, 'index'])->name('purchases.global-payments.index');

@@ -9,7 +9,8 @@
     </a>
 @else
     @can('purchasePayments.access')
-        <a href="{{ route('purchase-payments.edit', [$data->purchase->id, $data->id]) }}" class="btn btn-info btn-sm" title="Lihat Detail Pembayaran">
+        @php($editReturnContext = ((int) $data->purchase->setting_id === (int) session('setting_id')) ? 'scoped' : 'global')
+        <a href="{{ route('purchase-payments.edit', array_merge(['purchase_id' => $data->purchase->id, 'purchasePayment' => $data->id], \App\Support\Documents\DetailReturnContext::params('purchase', $data->purchase->id, $editReturnContext))) }}" class="btn btn-info btn-sm" title="Lihat Detail Pembayaran">
             <i class="bi bi-eye"></i>
         </a>
     @endcan

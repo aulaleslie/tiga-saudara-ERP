@@ -3,12 +3,19 @@
 
 @section('title', 'Rincian Penjualan')
 
+@php
+    $effectiveDetailContext = $detailContext ?? ((isset($globalMode) && $globalMode) ? 'global_payment' : 'scoped');
+    $backUrl = $effectiveDetailContext === 'global_payment'
+        ? route('sales.global-payments.index')
+        : (\Illuminate\Support\Facades\Gate::allows('sales.access') ? route('sales.index') : route('home'));
+    $documentSetting = $setting ?? optional($sale)->tenantSetting ?? settings();
+@endphp
 @section('breadcrumb')
     <ol class="breadcrumb border-0 m-0">
         <li class="breadcrumb-item"><a href="{{ route('home') }}">Beranda</a></li>
-        @if(isset($globalMode) && $globalMode)
+        @if($effectiveDetailContext === 'global_payment')
             <li class="breadcrumb-item"><a href="{{ route('sales.global-payments.index') }}">Pembayaran Penjualan Global</a></li>
-        @else
+        @elseif(\Illuminate\Support\Facades\Gate::allows('sales.access'))
             <li class="breadcrumb-item"><a href="{{ route('sales.index') }}">Penjualan</a></li>
         @endif
         <li class="breadcrumb-item active">Rincian</li>
@@ -54,15 +61,110 @@
                     <i class="bi bi-file-earmark-text"></i> Cetak Nota Penawaran
                 </a>
 
-                @if($globalMode && $sale->live_due_amount > 0 && auth()->user()->can('salePayments.create'))
-                    <a href="{{ route('sales.global-payments.create', $sale->id) }}"
-                       class="btn btn-sm btn-primary mfs-auto mfe-1 d-print-none">
-                        <i class="bi bi-cash-coin"></i> Pembayaran Global
+                @php
+                    $saleActions = $detailActions ?? app(\Modules\Sale\Support\SaleDetailActionResolver::class)->resolve(auth()->user(), $sale, $effectiveDetailContext);
+                    $saleReturnParams = \App\Support\Documents\DetailReturnContext::params('sale', $sale->id, $effectiveDetailContext);
+                @endphp
+
+                @if($saleActions['can_edit'] && $saleActions['edit_url'])
+                    <a href="{{ $saleActions['edit_url'] }}"
+                       id="sale-header-edit"
+                       class="btn btn-sm btn-primary mfe-1 d-print-none">
+                        @if($saleActions['edit_mode'] === \Modules\Sale\Entities\Sale::EDIT_MODE_MONETARY_ONLY)
+                            <i class="bi bi-cash-coin"></i> Ubah Nilai (Moneter)
+                        @else
+                            <i class="bi bi-pencil"></i> Ubah
+                        @endif
                     </a>
                 @endif
 
-                <a class="btn btn-sm btn-info {{ (isset($globalMode) && $globalMode) ? 'mfs-auto' : '' }} mfe-1 d-print-none"
-                   href="{{ (isset($globalMode) && $globalMode) ? route('sales.global-payments.index') : route('sales.index') }}">
+                @if($saleActions['can_submit_approval'])
+                    <form method="POST" action="{{ route('sales.updateStatus', $sale->id) }}" class="d-inline mfe-1 d-print-none">
+                        @csrf
+                        @method('PATCH')
+                        <input type="hidden" name="status" value="WAITING_APPROVAL">
+                        <input type="hidden" name="return_doc_type" value="sale">
+                        <input type="hidden" name="return_doc_id" value="{{ $sale->id }}">
+                        <input type="hidden" name="return_context" value="{{ $effectiveDetailContext }}">
+                        <button type="submit" class="btn btn-sm btn-warning">
+                            <i class="bi bi-send"></i> Kirim untuk Persetujuan
+                        </button>
+                    </form>
+                @endif
+
+                @if($saleActions['can_approve'])
+                    <form method="POST" action="{{ route('sales.updateStatus', $sale->id) }}" class="d-inline mfe-1 d-print-none" data-sale-approval-id="{{ $sale->id }}" data-status="APPROVED">
+                        @csrf
+                        @method('PATCH')
+                        <input type="hidden" name="status" value="APPROVED">
+                        <input type="hidden" name="return_doc_type" value="sale">
+                        <input type="hidden" name="return_doc_id" value="{{ $sale->id }}">
+                        <input type="hidden" name="return_context" value="{{ $effectiveDetailContext }}">
+                        <button type="submit" class="btn btn-sm btn-success">
+                            <i class="bi bi-check-circle"></i> Setuju
+                        </button>
+                    </form>
+                @endif
+
+                @if($saleActions['can_reject'])
+                    <form method="POST" action="{{ route('sales.updateStatus', $sale->id) }}" class="d-inline mfe-1 d-print-none">
+                        @csrf
+                        @method('PATCH')
+                        <input type="hidden" name="status" value="REJECTED">
+                        <input type="hidden" name="return_doc_type" value="sale">
+                        <input type="hidden" name="return_doc_id" value="{{ $sale->id }}">
+                        <input type="hidden" name="return_context" value="{{ $effectiveDetailContext }}">
+                        <button type="submit" class="btn btn-sm btn-danger">
+                            <i class="bi bi-x-circle"></i> Tolak
+                        </button>
+                    </form>
+                @endif
+
+                @if($saleActions['can_dispatch'])
+                    <a href="{{ route('sales.dispatch', array_merge(['sale' => $sale->id], $saleReturnParams)) }}"
+                       class="btn btn-sm btn-primary mfe-1 d-print-none">
+                        <i class="bi bi-box-seam"></i> Kirim Barang
+                    </a>
+                @endif
+
+                @if($saleActions['can_global_payment_create'])
+                    <a href="{{ route('sales.global-payments.create', array_merge(['sale_id' => $sale->id], $saleReturnParams)) }}"
+                       class="btn btn-sm btn-success mfe-1 d-print-none">
+                        <i class="bi bi-cash-coin"></i> Pembayaran Global
+                    </a>
+                @elseif($saleActions['can_add_payment'])
+                    <a href="{{ route('sale-payments.create', array_merge(['sale_id' => $sale->id], $saleReturnParams)) }}"
+                       class="btn btn-sm btn-success mfe-1 d-print-none">
+                        <i class="bi bi-plus-circle-dotted"></i> Tambah Pembayaran
+                    </a>
+                @endif
+
+                @if($saleActions['can_archive'])
+                    <form method="POST" action="{{ route('sales.archive', $sale->id) }}" class="d-inline mfe-1 d-print-none"
+                          onsubmit="return confirm('Anda Yakin untuk Mengarsipkan?');">
+                        @csrf
+                        @method('PUT')
+                        <input type="hidden" name="return_context" value="{{ $effectiveDetailContext }}">
+                        <button type="submit" class="btn btn-sm btn-outline-warning">
+                            <i class="bi bi-archive"></i> Arsipkan
+                        </button>
+                    </form>
+                @endif
+
+                @if($saleActions['can_delete'])
+                    <form method="POST" action="{{ route('sales.destroy', $sale->id) }}" class="d-inline mfe-1 d-print-none"
+                          onsubmit="return confirm('Anda Yakin untuk Menghapus? Data akan Terhapus Permanen!');">
+                        @csrf
+                        @method('DELETE')
+                        <input type="hidden" name="return_context" value="{{ $effectiveDetailContext }}">
+                        <button type="submit" class="btn btn-sm btn-outline-danger">
+                            <i class="bi bi-trash"></i> Hapus
+                        </button>
+                    </form>
+                @endif
+
+                <a class="btn btn-sm btn-info mfe-1 d-print-none"
+                   href="{{ $backUrl }}">
                     <i class="bi bi-back"></i> Kembali
                 </a>
             </div>
@@ -71,17 +173,10 @@
                     <!-- Informasi Bisnis -->
                     <div class="col-sm-4 mb-3 mb-md-0">
                         <h5 class="mb-2 border-bottom pb-2">Informasi Bisnis:</h5>
-                        @if(isset($globalMode) && $globalMode && isset($setting))
-                            <div><strong>{{ $setting->company_name }}</strong></div>
-                            <div>{{ $setting->company_address }}</div>
-                            <div>Email: {{ $setting->company_email }}</div>
-                            <div>Kontak: {{ $setting->company_phone }}</div>
-                        @else
-                            <div><strong>{{ optional(settings())->company_name }}</strong></div>
-                            <div>{{ optional(settings())->company_address }}</div>
-                            <div>Email: {{ optional(settings())->company_email }}</div>
-                            <div>Kontak: {{ optional(settings())->company_phone }}</div>
-                        @endif
+                        <div><strong>{{ optional($documentSetting)->company_name }}</strong></div>
+                        <div>{{ optional($documentSetting)->company_address }}</div>
+                        <div>Email: {{ optional($documentSetting)->company_email }}</div>
+                        <div>Kontak: {{ optional($documentSetting)->company_phone }}</div>
                     </div>
                     <!-- Informasi Pelanggan -->
                     <div class="col-sm-4 mb-3 mb-md-0">
@@ -306,7 +401,7 @@
             <div class="row mt-4">
                 <div class="col-sm-12">
                     <h5 class="mb-2 border-bottom pb-2">Lampiran:</h5>
-                    @if(!(isset($globalMode) && $globalMode))
+                    @if($saleActions['can_manage_attachments'])
                         @can('sales.edit')
                             @if(!$sale->isArchived())
                                 <form action="{{ route('sales.attachments.store', $sale->id) }}"
@@ -358,7 +453,7 @@
                                         <div>{{ $displayName }}</div>
                                         <small class="text-muted">{{ $media->humanReadableSize }}</small>
                                     </div>
-                                    @if(!(isset($globalMode) && $globalMode))
+                                    @if($saleActions['can_manage_attachments'])
                                         <div class="btn-group mt-2 mt-sm-0">
                                             <a class="btn btn-sm btn-outline-primary" href="{{ $media->getUrl() }}"
                                                @if($isImage)
@@ -596,7 +691,7 @@
                             <i class="bi bi-pencil-square mr-2"></i> Ubah Nilai (Moneter)
                         </a>
                     @endif
-                    @include('partials.date-adjustment-modal', ['document' => $sale, 'globalMode' => true])
+                    @include('partials.date-adjustment-modal', ['document' => $sale, 'globalMode' => $effectiveDetailContext === 'global_payment'])
                 @else
                     @if ($sale->status === Sale::STATUS_DRAFTED)
                         <form method="POST" action="{{ route('sales.updateStatus', $sale->id) }}" class="d-inline">

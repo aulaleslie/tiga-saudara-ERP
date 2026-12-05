@@ -25,9 +25,8 @@ class SalePolicy
                 return false;
             }
         } else {
-            // Verify sale belongs to user's current setting (tenant scoped)
-            $currentSettingId = session('setting_id');
-            if ($sale->setting_id !== $currentSettingId) {
+            // Verify sale belongs to an accessible business for this user
+            if (! app(\App\Support\Documents\DocumentBusinessAuthority::class)->canAccessBusiness($user, (int) $sale->setting_id)) {
                 return false;
             }
         }
@@ -54,9 +53,8 @@ class SalePolicy
                 return false;
             }
         } else {
-            // Verify sale belongs to user's current setting (tenant scoped)
-            $currentSettingId = session('setting_id');
-            if ($sale->setting_id !== $currentSettingId) {
+            // Verify sale belongs to an accessible business for this user
+            if (! app(\App\Support\Documents\DocumentBusinessAuthority::class)->canAccessBusiness($user, (int) $sale->setting_id)) {
                 return false;
             }
         }

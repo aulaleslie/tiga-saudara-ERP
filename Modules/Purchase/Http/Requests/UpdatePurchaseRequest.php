@@ -21,6 +21,7 @@ class UpdatePurchaseRequest extends FormRequest
     public function rules()
     {
         $purchase = $this->route('purchase');
+        $settingId = (int) ($purchase?->setting_id ?: session('setting_id'));
 
         return [
             'supplier_id' => [
@@ -29,18 +30,18 @@ class UpdatePurchaseRequest extends FormRequest
                 'exists:suppliers,id',
                 $this->activeUnlessUnchanged(Supplier::class, $purchase?->supplier_id, 'Pemasok yang dipilih tidak aktif.'),
             ],
-            'reference' => 'required|string|max:255|unique:purchases,reference,' . $this->route('purchase')->id . ',id,setting_id,' . session('setting_id'),
+            'reference' => 'required|string|max:255|unique:purchases,reference,' . $purchase->id . ',id,setting_id,' . $settingId,
             'supplier_purchase_number' => [
                 'sometimes',
                 'nullable',
                 'string',
                 'max:255',
                 Rule::unique('purchases', 'supplier_purchase_number')
-                    ->ignore($this->route('purchase')->id)
-                    ->where('setting_id', session('setting_id'))
+                    ->ignore($purchase->id)
+                    ->where('setting_id', $settingId)
                     ->whereNull('archived_at'),
             ],
-            'tax_ref_no' => 'sometimes|nullable|string|max:255|unique:purchases,tax_ref_no,' . $this->route('purchase')->id . ',id,setting_id,' . session('setting_id'),
+            'tax_ref_no' => 'sometimes|nullable|string|max:255|unique:purchases,tax_ref_no,' . $purchase->id . ',id,setting_id,' . $settingId,
             'date' => 'required|date',
             'due_date' => 'required|date|after_or_equal:date',
             'tax_id' => [

@@ -6,6 +6,11 @@
     <div class="container-fluid">
         <form id="payment-form" action="{{ route('purchases.global-payments.store', $supplier->id) }}" method="POST">
             @csrf
+            @if(old('return_doc_type', request('return_doc_type')))
+                <input type="hidden" name="return_doc_type" value="{{ old('return_doc_type', request('return_doc_type')) }}">
+                <input type="hidden" name="return_doc_id" value="{{ old('return_doc_id', request('return_doc_id')) }}">
+                <input type="hidden" name="return_context" value="{{ old('return_context', request('return_context', 'global_payment')) }}">
+            @endif
             <input type="hidden" name="idempotency_token" value="{{ \Illuminate\Support\Str::uuid() }}">
             <div class="row">
                 <div class="col-lg-12">

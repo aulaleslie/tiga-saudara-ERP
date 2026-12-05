@@ -565,7 +565,7 @@ document.addEventListener('DOMContentLoaded', function() {
             `;
             form.insertBefore(alertDiv, form.firstChild);
             setTimeout(() => {
-                window.location.href = "{{ route('purchases.show', $purchase) }}";
+                window.location.href = "{{ \App\Support\Documents\DetailReturnContext::resolveRedirectUrl(\App\Support\Documents\DetailReturnContext::fromRequest(request()), 'purchase', route('purchases.show', $purchase)) }}";
             }, 1000);
         })
         .catch(error => {

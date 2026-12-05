@@ -89,6 +89,8 @@ class GlobalPurchasePaymentController extends Controller
         $normBatches = app(\Modules\Purchase\Services\PurchaseNormalizationHistoryQueryService::class)
             ->getExecutedBatchesForPurchase($purchase);
 
+        $detailActions = app(\Modules\Purchase\Support\PurchaseDetailActionResolver::class)->resolve(auth()->user(), $purchase, 'global_payment');
+
         // Use the standard purchase detail view but pass globalMode to adjust links/actions
         return view('purchase::show', [
             'purchase' => $purchase,
@@ -96,8 +98,10 @@ class GlobalPurchasePaymentController extends Controller
             'receivedNotes' => $receivedNotes,
             'normBatches' => $normBatches,
             'globalMode' => true,
+            'detailContext' => 'global_payment',
             'setting' => $setting,
             'projectionProductId' => $projectionProductId,
+            'detailActions' => $detailActions,
         ]);
     }
 
@@ -195,7 +199,13 @@ class GlobalPurchasePaymentController extends Controller
         ]));
 
         toast('Pembayaran Global berhasil dibuat!', 'success');
-        return redirect()->route('purchases.global-payments.index');
+        $returnContext = \App\Support\Documents\DetailReturnContext::fromRequest($request);
+        $redirectUrl = \App\Support\Documents\DetailReturnContext::resolveRedirectUrl(
+            $returnContext,
+            'purchase',
+            route('purchases.global-payments.index')
+        );
+        return redirect()->to($redirectUrl);
     }
 
     public function editMonetary($purchase_id)

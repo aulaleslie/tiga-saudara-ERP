@@ -20,6 +20,10 @@ use Modules\Sale\Http\Controllers\SaleReportingDateController;
 
 Route::group(['middleware' => ['auth', 'role.setting']], function () {
 
+    // General Global Sale Detail (cross-business lifecycle inspection, independent of payment eligibility)
+    Route::get('/sales/global/{sale_id}', [SaleController::class, 'showGlobal'])
+        ->name('sales.global.show');
+
     // Global Payments - Cross-setting multi-invoice payment (MUST be before resource route)
     Route::get('/sales/global-payments', [GlobalSalePaymentController::class, 'index'])
         ->name('sales.global-payments.index')

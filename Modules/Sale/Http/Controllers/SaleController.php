@@ -74,7 +74,7 @@ class SaleController extends Controller
 
         if ($request->filled('sale_id')) {
             $sale = Sale::withArchived()->findOrFail($request->input('sale_id'));
-            $this->ensureSaleBelongsToCurrentSetting($sale);
+            $this->ensureSaleAccessibleForAction($sale);
         }
 
         return view('sale::dispatch.filtered-index', compact('sale'));
@@ -172,6 +172,23 @@ class SaleController extends Controller
         $this->ensureSaleBelongsToCurrentSetting($sale);
         Log::info('SaleController::show: passed ensureSaleBelongsToCurrentSetting');
 
+        return $this->renderSaleDetail($sale, $dataTable, false, 'scoped');
+    }
+
+    public function showGlobal($sale_id, SalePaymentsDataTable $dataTable)
+    {
+        $sale = Sale::withArchived()->findOrFail($sale_id);
+
+        abort_unless(
+            app(\App\Support\Documents\DocumentBusinessAuthority::class)->canViewSaleGeneralGlobal(auth()->user(), $sale),
+            403
+        );
+
+        return $this->renderSaleDetail($sale, $dataTable, true, 'global');
+    }
+
+    private function renderSaleDetail(Sale $sale, SalePaymentsDataTable $dataTable, bool $globalMode, string $detailContext)
+    {
         $sale->load([
             'saleDetails.bundleItems.product',
             'bundleItems.product', // Standalone bundle items
@@ -182,6 +199,7 @@ class SaleController extends Controller
             'salePayments.paymentMethod',
             'reportingDateAudits.actor',
             'dueDateAudits.actor',
+            'tenantSetting',
         ]);
         Log::info('SaleController::show: relationships loaded');
 
@@ -203,11 +221,12 @@ class SaleController extends Controller
         app(SaleSerialDisplayResolver::class)->annotateDispatchesForSale($sale);
         Log::info('SaleController::show: dispatches annotated');
 
-        $globalMode = false;
+        $setting = $sale->tenantSetting ?? \Modules\Setting\Entities\Setting::find($sale->setting_id);
+        $detailActions = app(\Modules\Sale\Support\SaleDetailActionResolver::class)->resolve(auth()->user(), $sale, $detailContext);
 
         return $dataTable
-            ->with(['sale_id' => $sale->id])
-            ->render('sale::show', compact('sale', 'customer', 'dispatches', 'globalMode'));
+            ->with(['sale_id' => $sale->id, 'globalMode' => $detailContext === 'global_payment'])
+            ->render('sale::show', compact('sale', 'customer', 'dispatches', 'globalMode', 'detailContext', 'setting', 'detailActions'));
     }
 
 
@@ -215,7 +234,7 @@ class SaleController extends Controller
     {
         abort_if(Gate::denies('sales.edit'), 403);
 
-        $this->ensureSaleBelongsToCurrentSetting($sale);
+        $this->ensureSaleAccessibleForAction($sale);
 
         $editMode = $sale->resolveEditMode();
         if ($editMode === Sale::EDIT_MODE_NONE) {
@@ -314,7 +333,7 @@ class SaleController extends Controller
     {
         abort_if(Gate::denies('sales.edit'), 403);
 
-        $this->ensureSaleBelongsToCurrentSetting($sale);
+        $this->ensureSaleAccessibleForAction($sale);
 
         $editMode = $sale->resolveEditMode();
         if ($editMode === Sale::EDIT_MODE_NONE) {
@@ -372,7 +391,7 @@ class SaleController extends Controller
     {
         abort_unless(Gate::any(['sales.edit', 'sales.approval']), 403);
 
-        $this->ensureSaleBelongsToCurrentSetting($sale);
+        $this->ensureSaleAccessibleForAction($sale);
 
         $validated = $request->validate([
             'status' => 'required|string|in:' . implode(',', [
@@ -382,6 +401,12 @@ class SaleController extends Controller
                 ]),
             'acknowledge_lifecycle_warning' => 'nullable|boolean',
         ]);
+
+        if ($validated['status'] === Sale::STATUS_WAITING_APPROVAL) {
+            abort_unless(Gate::allows('sales.edit') && $sale->status === Sale::STATUS_DRAFTED, 403);
+        } elseif (in_array($validated['status'], [Sale::STATUS_APPROVED, Sale::STATUS_REJECTED], true)) {
+            abort_unless(Gate::allows('sales.approval') && $sale->status === Sale::STATUS_WAITING_APPROVAL, 403);
+        }
 
         if ($validated['status'] === Sale::STATUS_APPROVED) {
             $saleDetails = $sale->saleDetails->loadMissing('bundleItems');
@@ -432,7 +457,7 @@ class SaleController extends Controller
     {
         abort_if(Gate::denies('sales.archive'), 403);
 
-        $this->ensureSaleBelongsToCurrentSetting($sale);
+        $this->ensureSaleAccessibleForAction($sale);
 
         // Block if processed
         if (in_array($sale->status, [Sale::STATUS_DISPATCHED, Sale::STATUS_DISPATCHED_PARTIALLY])) {
@@ -446,14 +471,14 @@ class SaleController extends Controller
 
         toast('Penjualan Diarsipkan!', 'info');
 
-        return redirect()->route('sales.index');
+        return redirect()->to(\App\Support\Documents\DetailReturnContext::fallbackListUrl('sale', request('return_context', 'scoped')));
     }
 
     public function destroy(Sale $sale)
     {
         abort_if(Gate::denies('sales.delete'), 403);
 
-        $this->ensureSaleBelongsToCurrentSetting($sale);
+        $this->ensureSaleAccessibleForAction($sale);
 
         // Rule: Partially or Fully Dispatched -> Hard Block
         if (in_array($sale->status, [Sale::STATUS_DISPATCHED, Sale::STATUS_DISPATCHED_PARTIALLY])) {
@@ -471,17 +496,17 @@ class SaleController extends Controller
 
         toast('Penjualan Dihapus!', 'warning');
 
-        return redirect()->route('sales.index');
+        return redirect()->to(\App\Support\Documents\DetailReturnContext::fallbackListUrl('sale', request('return_context', 'scoped')));
     }
 
     public function dispatch(Sale $sale)
     {
         abort_if(Gate::denies('sales.dispatch'), 403);
 
-        $this->ensureSaleBelongsToCurrentSetting($sale);
+        $this->ensureSaleAccessibleForAction($sale);
 
-        $currentSettingId = (int) session('setting_id');
-        $locations = Location::where('setting_id', $currentSettingId)
+        $documentSettingId = (int) $sale->setting_id;
+        $locations = Location::where('setting_id', $documentSettingId)
             ->orderBy('name')
             ->get();
 
@@ -594,14 +619,14 @@ class SaleController extends Controller
     {
         abort_if(Gate::denies('sales.dispatch'), 403);
 
-        $this->ensureSaleBelongsToCurrentSetting($sale);
+        $this->ensureSaleAccessibleForAction($sale);
 
         Log::info('Store dispatch request', [
             'request' => $request->all()
         ]);
 
-        $currentSettingId = (int) session('setting_id');
-        $allowedLocationIds = Location::where('setting_id', $currentSettingId)
+        $documentSettingId = (int) $sale->setting_id;
+        $allowedLocationIds = Location::where('setting_id', $documentSettingId)
             ->pluck('id')
             ->map(fn ($id) => (int) $id)
             ->all();
@@ -990,7 +1015,14 @@ class SaleController extends Controller
 
             DB::commit();
             toast('Pengiriman berhasil disimpan dan menunggu persetujuan.', 'success');
-            return redirect()->route('sales.dispatches.index');
+            $returnContext = \App\Support\Documents\DetailReturnContext::fromRequest($request);
+            $redirectUrl = \App\Support\Documents\DetailReturnContext::resolveRedirectUrl(
+                $returnContext,
+                'sale',
+                route('sales.dispatches.index')
+            );
+
+            return redirect()->to($redirectUrl);
 
         } catch (Exception $e) {
             DB::rollBack();
@@ -1003,7 +1035,7 @@ class SaleController extends Controller
     public function approveDispatch(Dispatch $dispatch): RedirectResponse
     {
         abort_if(Gate::denies('salesDispatches.approval'), 403);
-        $this->ensureSaleBelongsToCurrentSetting($dispatch->sale);
+        $this->ensureSaleAccessibleForAction($dispatch->sale);
 
         $sale = $dispatch->sale;
         $saleDetails = $sale->saleDetails->loadMissing('bundleItems');
@@ -1098,7 +1130,7 @@ class SaleController extends Controller
     public function rejectDispatch(Request $request, Dispatch $dispatch): RedirectResponse
     {
         abort_if(Gate::denies('salesDispatches.approval'), 403);
-        $this->ensureSaleBelongsToCurrentSetting($dispatch->sale);
+        $this->ensureSaleAccessibleForAction($dispatch->sale);
 
         if (!$dispatch->isPending()) {
             toast('Pengiriman ini sudah diproses sebelumnya.', 'error');
@@ -1237,7 +1269,7 @@ class SaleController extends Controller
         // Transaction record
         Transaction::create([
             'product_id' => $product->id,
-            'setting_id' => session('setting_id'),
+            'setting_id' => $sale->setting_id ?: session('setting_id'),
             'quantity' => -$qty,
             'current_quantity' => $afterQuantity,
             'broken_quantity' => 0,
@@ -1557,10 +1589,18 @@ class SaleController extends Controller
         }
     }
 
+    private function ensureSaleAccessibleForAction(Sale $sale): void
+    {
+        $user = auth()->user();
+        if (! $user || ! app(\App\Support\Documents\DocumentBusinessAuthority::class)->canAccessBusiness($user, (int) $sale->setting_id)) {
+            abort(403);
+        }
+    }
+
     public function storeAttachment(Request $request, Sale $sale): RedirectResponse
     {
         abort_if(Gate::denies('sales.edit'), 403);
-        $this->ensureSaleBelongsToCurrentSetting($sale);
+        $this->ensureSaleAccessibleForAction($sale);
 
         if ($sale->archived_at) {
             abort(403, 'Tidak dapat menambah lampiran pada penjualan yang diarsipkan.');
@@ -1584,7 +1624,7 @@ class SaleController extends Controller
     public function destroyAttachment(Sale $sale, Media $media): RedirectResponse
     {
         abort_if(Gate::denies('sales.edit'), 403);
-        $this->ensureSaleBelongsToCurrentSetting($sale);
+        $this->ensureSaleAccessibleForAction($sale);
 
         if ($sale->archived_at) {
             abort(403, 'Tidak dapat menghapus lampiran pada penjualan yang diarsipkan.');

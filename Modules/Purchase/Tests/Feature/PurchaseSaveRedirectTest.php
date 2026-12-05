@@ -188,8 +188,26 @@ class PurchaseSaveRedirectTest extends TestCase
         $foreign = new Purchase(['setting_id' => $otherSetting->id]);
         $foreign->id = 102;
 
-        // The detail page 404s outside the active setting, so cross-business saves land on the list
+        // Without cross-business override, cross-business saves fall back to the list
         $this->assertSame(route('purchases.show', $own), PurchaseSaveRedirect::url($own));
         $this->assertSame(route('purchases.index'), PurchaseSaveRedirect::url($foreign));
+    }
+
+    public function test_purchase_saved_into_accessible_foreign_business_redirects_to_global_detail(): void
+    {
+        $otherSetting = Setting::factory()->create(['is_pkp' => false]);
+        \Spatie\Permission\Models\Permission::findOrCreate('documents.business.override', 'web');
+
+        $this->actingWith(['purchases.show', 'purchases.access', 'documents.business.override']);
+        $role = \Spatie\Permission\Models\Role::findOrCreate('Staff', 'web');
+        auth()->user()->settings()->syncWithoutDetaching([
+            $otherSetting->id => ['role_id' => $role->id],
+        ]);
+
+        $foreign = new Purchase(['setting_id' => $otherSetting->id]);
+        $foreign->id = 102;
+
+        $this->assertSame(route('purchases.global.show', $foreign->id), PurchaseSaveRedirect::url($foreign));
+        $this->assertSame($this->setting->id, session('setting_id'));
     }
 }

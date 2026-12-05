@@ -101,6 +101,7 @@
                                     'name' => $key,
                                     'formName' => 'selectedLocations[' . $key . ']',
                                     'selected' => $selectedLocations[$key] ?? null,
+                                    'selectedSettingId' => $sale->setting_id,
                                     'placeholder' => 'Pilih...',
                                     'dispatchTo' => 'sale.dispatch-sale-table'
                                 ], key('location-dropdown-' . $key))
