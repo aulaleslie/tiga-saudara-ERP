@@ -1,0 +1,43 @@
+services:
+  server1:
+    build: .
+    container_name: server1
+    environment:
+      SERVER_NAME: SERVER-1
+      KEEPALIVED_CONFIG: server1
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, NET_RAW]
+    tmpfs: ["/run:mode=755"]
+    networks:
+      failover:
+        ipv4_address: 172.30.0.9
+    healthcheck:
+      test: ["CMD-SHELL", "ip -4 addr show dev eth0 | grep -q '172.30.0.7/32' && curl --noproxy '*' -fsS --max-time 1 http://172.30.0.7/ | grep -qx 'Hello from SERVER-1'"]
+      interval: 1s
+      timeout: 2s
+      retries: 20
+
+  server2:
+    build: .
+    container_name: server2
+    environment:
+      SERVER_NAME: SERVER-2
+      KEEPALIVED_CONFIG: server2
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, NET_RAW]
+    tmpfs: ["/run:mode=755"]
+    depends_on:
+      server1:
+        condition: service_healthy
+    networks:
+      failover:
+        ipv4_address: 172.30.0.8
+
+networks:
+  failover:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+          ip_range: 172.30.0.128/25
+          gateway: 172.30.0.1
