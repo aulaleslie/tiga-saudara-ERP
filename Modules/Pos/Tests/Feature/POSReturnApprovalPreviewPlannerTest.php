@@ -2115,4 +2115,211 @@ class POSReturnApprovalPreviewPlannerTest extends PosTransactionFeatureTestCase
 
         return $this->submissionService->submitDraftForApproval($posReturn);
     }
+
+    /** @test */
+    public function it_resolves_cross_owner_a_to_b_to_a_pending_original_source_intent_without_mutating_source_rows(): void
+    {
+        $this->actingAsInSetting($this->user, $this->setting);
+        [$transaction, $checkout] = $this->createTransactionWithCheckout();
+
+        $product = $this->createStockedProduct($this->setting, $this->location, [
+            'product_code' => 'XOWN-ABA-' . uniqid(),
+            'product_name' => 'Cross Owner A-B-A Product',
+            'serial_number_required' => true,
+            'sale_price' => 1200,
+        ]);
+
+        $serialA = $this->createSerialNumber($product, $this->location, 'SN-ABA-A-' . uniqid());
+        $serialB = $this->createSerialNumber($product, $this->secondLocation, 'SN-ABA-B-' . uniqid());
+
+        [$originalSale, $originalDetail, $originalDispatch] = $this->createSaleGraph(
+            $checkout,
+            $this->setting->id,
+            $this->location->id,
+            'ABA1',
+            $product,
+            [
+                'serial_number_ids' => [$serialA->id],
+                'sub_total' => 1200,
+                'unit_price' => 1200,
+                'price' => 1200,
+            ]
+        );
+        $customer = \Modules\People\Entities\Customer::factory()->create(['setting_id' => $this->setting->id]);
+        $originalSale->update([
+            'customer_id' => $customer->id,
+            'customer_name' => $customer->customer_name,
+        ]);
+
+        // Completed Return #1: A (Setting 1) -> B (Setting 2)
+        $completedReturn = PosReturn::create([
+            'reference' => 'PR-ABA-1-' . uniqid(),
+            'transaction_code' => $transaction->code,
+            'receipt_number' => $checkout->receipt_number,
+            'pos_transaction_id' => $transaction->id,
+            'pos_checkout_id' => $checkout->id,
+            'setting_id' => $this->setting->id,
+            'status' => PosReturn::STATUS_COMPLETED,
+            'approval_status' => 'APPROVED',
+            'return_option' => PosReturn::OPTION_PRODUCT_REPLACEMENT,
+            'total_amount' => 1200,
+            'source_snapshot' => [],
+            'source_snapshot_hash' => 'hash-' . uniqid(),
+            'created_by' => $this->user->id,
+            'approved_at' => now()->subHour(),
+            'is_reversed' => false,
+        ]);
+
+        $checkoutSale = PosCheckoutSale::where('pos_checkout_id', $checkout->id)
+            ->where('sale_id', $originalSale->id)
+            ->firstOrFail();
+
+        $completedLine = PosReturnLine::create([
+            'pos_return_id' => $completedReturn->id,
+            'pos_checkout_sale_id' => $checkoutSale->id,
+            'sale_id' => $originalSale->id,
+            'sale_detail_id' => $originalDetail->id,
+            'dispatch_detail_id' => $originalDispatch->id,
+            'source_setting_id' => $this->setting->id,
+            'source_location_id' => $this->location->id,
+            'product_id' => $product->id,
+            'product_name' => $product->product_name,
+            'product_code' => $product->product_code,
+            'quantity' => 1,
+            'unit_price' => 1200,
+            'line_total' => 1200,
+            'stock_behavior' => PosReturnLine::STOCK_BEHAVIOR_MANAGED,
+            'resolution' => PosReturnLine::RESOLUTION_PRODUCT_REPLACEMENT,
+            'returned_serial_id' => $serialA->id,
+            'replacement_serial_id' => $serialB->id,
+        ]);
+
+        // Replacement Sale under Setting 2 for Serial B
+        $replacementSale = Sale::create([
+            'setting_id' => $this->secondSetting->id,
+            'customer_id' => $customer->id,
+            'customer_name' => $customer->customer_name,
+            'total_amount' => 1200,
+            'paid_amount' => 1200,
+            'due_amount' => 0,
+            'date' => now()->toDateString(),
+            'status' => Sale::STATUS_DISPATCHED,
+            'payment_status' => 'PAID',
+            'payment_method' => 'CASH',
+            'reference' => 'SO-REPL-B-' . uniqid(),
+        ]);
+
+        $replacementSaleDetail = SaleDetails::create([
+            'sale_id' => $replacementSale->id,
+            'product_id' => $product->id,
+            'product_name' => $product->product_name,
+            'product_code' => $product->product_code,
+            'quantity' => 1,
+            'price' => 1200,
+            'unit_price' => 1200,
+            'sub_total' => 1200,
+            'product_discount_amount' => 0,
+            'product_discount_type' => 'fixed',
+            'product_tax_amount' => 0,
+        ]);
+
+        $replacementDispatch = Dispatch::create([
+            'sale_id' => $replacementSale->id,
+            'dispatch_date' => now()->subHour(),
+            'status' => Dispatch::STATUS_APPROVED,
+        ]);
+
+        $replacementDispatchDetail = DispatchDetail::create([
+            'dispatch_id' => $replacementDispatch->id,
+            'sale_id' => $replacementSale->id,
+            'sale_detail_id' => $replacementSaleDetail->id,
+            'product_id' => $product->id,
+            'dispatched_quantity' => 1,
+            'location_id' => $this->secondLocation->id,
+            'serial_numbers' => json_encode([$serialB->serial_number]),
+            'pos_return_line_id' => $completedLine->id,
+        ]);
+
+        // Serial A is back in stock (ACTIVE) at Setting 1; Serial B is SOLD on replacementDispatchDetail
+        $serialA->update([
+            'status' => ProductSerialNumber::STATUS_ACTIVE,
+            'dispatch_detail_id' => null,
+            'location_id' => $this->location->id,
+        ]);
+        $serialB->update([
+            'status' => ProductSerialNumber::STATUS_SOLD,
+            'dispatch_detail_id' => $replacementDispatchDetail->id,
+            'location_id' => $this->secondLocation->id,
+        ]);
+
+        // Pending Return #2 (#254-shaped): B -> A, retaining original source references
+        $snapshot = $this->snapshotService->build($transaction->id);
+        $pendingReturn = PosReturn::create([
+            'reference' => 'PR-ABA-2-' . uniqid(),
+            'transaction_code' => $transaction->code,
+            'receipt_number' => $checkout->receipt_number,
+            'pos_transaction_id' => $transaction->id,
+            'pos_checkout_id' => $checkout->id,
+            'setting_id' => $this->setting->id,
+            'status' => PosReturn::STATUS_PENDING_APPROVAL,
+            'approval_status' => 'PENDING',
+            'return_option' => PosReturn::OPTION_PRODUCT_REPLACEMENT,
+            'total_amount' => 1200,
+            'source_snapshot' => $snapshot,
+            'source_snapshot_hash' => $snapshot['hash'],
+            'created_by' => $this->user->id,
+        ]);
+
+        $pendingLine = PosReturnLine::create([
+            'pos_return_id' => $pendingReturn->id,
+            'pos_checkout_sale_id' => $checkoutSale->id,
+            'sale_id' => $originalSale->id,
+            'sale_detail_id' => $originalDetail->id,
+            'dispatch_detail_id' => $originalDispatch->id,
+            'source_setting_id' => $this->setting->id,
+            'source_location_id' => $this->location->id,
+            'product_id' => $product->id,
+            'product_name' => $product->product_name,
+            'product_code' => $product->product_code,
+            'quantity' => 1,
+            'unit_price' => 1200,
+            'line_total' => 1200,
+            'stock_behavior' => PosReturnLine::STOCK_BEHAVIOR_MANAGED,
+            'resolution' => PosReturnLine::RESOLUTION_PRODUCT_REPLACEMENT,
+            'returned_serial_id' => $serialB->id,
+            'replacement_serial_id' => $serialA->id,
+        ]);
+
+        $plan = $this->planner->plan($pendingReturn->fresh());
+
+        $this->assertFalse($plan['is_blocked'], 'Pending #254-shaped B->A return should be ready: ' . json_encode($plan['blockers']));
+        $this->assertSame('ready', $plan['status']);
+        $this->assertCount(1, $plan['groups']);
+
+        $group = $plan['groups'][0];
+        $detailPlan = $group['planned_details'][0];
+
+        $this->assertSame($replacementSale->id, (int) $group['planned_header']['sale_id']);
+        $this->assertSame($this->secondSetting->id, (int) $group['planned_header']['setting_id']);
+        $this->assertSame($this->secondLocation->id, (int) $group['planned_header']['location_id']);
+        $this->assertSame($replacementSaleDetail->id, (int) $detailPlan['sale_detail_id']);
+        $this->assertSame($replacementDispatchDetail->id, (int) $detailPlan['dispatch_detail_id']);
+        $this->assertSame('cross_owner_replacement', $detailPlan['execution_mode']);
+        $this->assertSame($this->setting->id, (int) $detailPlan['replacement_serial_owner_setting_id']);
+        $this->assertSame($this->location->id, (int) $detailPlan['replacement_serial_location_id']);
+        $this->assertTrue($detailPlan['effective_fulfillment_resolved']);
+
+        // Preview MUST be read-only: pending line still retains original references until approval
+        $pendingLine->refresh();
+        $this->assertSame($originalSale->id, (int) $pendingLine->sale_id);
+        $this->assertSame($originalDetail->id, (int) $pendingLine->sale_detail_id);
+        $this->assertSame($originalDispatch->id, (int) $pendingLine->dispatch_detail_id);
+        $this->assertSame(0, $pendingReturn->fresh()->saleReturns()->count());
+
+        // If the current replacement sale's price drifts, preview MUST detect snapshot_drift
+        $replacementSaleDetail->update(['unit_price' => 1350, 'price' => 1350, 'sub_total' => 1350]);
+        $driftedPlan = $this->planner->plan($pendingReturn->fresh());
+        $this->assertTrue($driftedPlan['is_blocked']);
+        $this->assertContains('snapshot_drift', collect($driftedPlan['blockers'])->pluck('code')->all());
+    }
 }

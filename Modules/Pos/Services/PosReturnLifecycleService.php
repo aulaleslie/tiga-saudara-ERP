@@ -70,7 +70,14 @@ class PosReturnLifecycleService
                 }
 
                 if ($approvalPlan !== null) {
-                    app(PosReturnApprovalPlanPersistenceService::class)->synchronize($posReturn, $approvalPlan);
+                    $freshPlan = app(PosReturnApprovalPreviewPlannerService::class)->plan($posReturn);
+                    if (! empty($freshPlan['blockers']) || ! empty($freshPlan['warnings'])) {
+                        $firstBlocker = $freshPlan['blockers'][0]['message']
+                            ?? $freshPlan['warnings'][0]['message']
+                            ?? 'Preview persetujuan terbaru belum siap dieksekusi.';
+                        throw new \RuntimeException($firstBlocker);
+                    }
+                    app(PosReturnApprovalPlanPersistenceService::class)->synchronize($posReturn, $freshPlan);
                 }
 
                 $posReturn = \Modules\Pos\Entities\PosReturn::query()
@@ -224,7 +231,14 @@ class PosReturnLifecycleService
                 }
 
                 if ($approvalPlan !== null) {
-                    app(PosReturnApprovalPlanPersistenceService::class)->synchronize($posReturn, $approvalPlan);
+                    $freshPlan = app(PosReturnApprovalPreviewPlannerService::class)->plan($posReturn);
+                    if (! empty($freshPlan['blockers']) || ! empty($freshPlan['warnings'])) {
+                        $firstBlocker = $freshPlan['blockers'][0]['message']
+                            ?? $freshPlan['warnings'][0]['message']
+                            ?? 'Preview persetujuan terbaru belum siap dieksekusi.';
+                        throw new \RuntimeException($firstBlocker);
+                    }
+                    app(PosReturnApprovalPlanPersistenceService::class)->synchronize($posReturn, $freshPlan);
                 }
 
                 $posReturn->update($updateData);

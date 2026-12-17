@@ -193,6 +193,41 @@ class PosReturnApprovalPreviewPlannerService
         $saleIds = $actionableLines->pluck('sale_id')->filter()->unique()->values();
         $saleDetailIds = $actionableLines->pluck('sale_detail_id')->filter()->unique()->values();
 
+        $fulfillmentContexts = [];
+        $fulfillmentErrors = [];
+
+        foreach ($actionableLines as $line) {
+            if (! $line->returned_serial_id || ! $line->dispatch_detail_id) {
+                continue;
+            }
+
+            try {
+                $resolved = $this->serialChainResolver->resolveProvenContextForReturnedSerial(
+                    (int) $line->returned_serial_id,
+                    (int) $line->dispatch_detail_id,
+                    $posReturn->pos_checkout_id ? (int) $posReturn->pos_checkout_id : null,
+                    $posReturn->pos_transaction_id ? (int) $posReturn->pos_transaction_id : null,
+                    (int) $posReturn->id,
+                    false
+                );
+
+                if ($resolved !== null) {
+                    $fulfillmentContexts[$line->id] = $resolved;
+                    if (! empty($resolved['sale_id'])) {
+                        $saleIds->push((int) $resolved['sale_id']);
+                    }
+                    if (! empty($resolved['sale_detail_id'])) {
+                        $saleDetailIds->push((int) $resolved['sale_detail_id']);
+                    }
+                }
+            } catch (\Throwable $e) {
+                $fulfillmentErrors[$line->id] = $e->getMessage();
+            }
+        }
+
+        $saleIds = $saleIds->filter()->unique()->values();
+        $saleDetailIds = $saleDetailIds->filter()->unique()->values();
+
         $checkoutSales = PosCheckoutSale::query()
             ->with(['sourceSetting:id,company_name', 'sourceLocation:id,name'])
             ->where('pos_checkout_id', $posReturn->pos_checkout_id)
@@ -249,6 +284,8 @@ class PosReturnApprovalPreviewPlannerService
             'component_bundle_items' => $componentBundleItems,
             'fresh_snapshot' => $freshSnapshot,
             'valuation_errors' => [],
+            'fulfillment_contexts' => $fulfillmentContexts,
+            'fulfillment_errors' => $fulfillmentErrors,
         ];
 
         $context['planned_cash_amounts'] = $this->calculatePlannedCashReturnAmounts($posReturn, $actionableLines, $context);
@@ -365,13 +402,24 @@ class PosReturnApprovalPreviewPlannerService
             }
         }
 
-        $currentEffectiveUnitPrice = $this->resolveEffectiveUnitFinancialBasis($saleDetail, $line, $checkoutSales, $posReturn);
+        $fulfillmentContext = $planningContext['fulfillment_contexts'][$line->id] ?? null;
+        $fulfillmentError = $planningContext['fulfillment_errors'][$line->id] ?? null;
+        $useResolvedContext = is_array($fulfillmentContext) && ! empty($fulfillmentContext['has_proven_replacement_dispatch']);
+
+        $effectiveSale = $useResolvedContext
+            ? ($sales->get((int) ($fulfillmentContext['sale_id'] ?? 0)) ?? $sale)
+            : $sale;
+        $effectiveSaleDetail = $useResolvedContext
+            ? ($saleDetails->get((int) ($fulfillmentContext['sale_detail_id'] ?? 0)) ?? $saleDetail)
+            : $saleDetail;
+
+        $currentEffectiveUnitPrice = $this->resolveEffectiveUnitFinancialBasis($effectiveSaleDetail, $line, $checkoutSales, $posReturn);
         $expectedBasis = (float) ($line->line_meta['reviewed_unit_price'] ?? $line->unit_price);
 
         if (abs($currentEffectiveUnitPrice - $expectedBasis) > 0.01) {
             $blockers[] = $this->message('snapshot_drift', 'Nilai moneter pada dokumen sumber telah berubah (harga, diskon, atau alokasi pajak). Diperlukan peninjauan ulang sebelum persetujuan.', [
                 'pos_return_line_id' => $line->id,
-                'sale_detail_id' => $line->sale_detail_id,
+                'sale_detail_id' => $effectiveSaleDetail->id,
                 'submitted_unit_price' => $expectedBasis,
                 'current_unit_price' => $currentEffectiveUnitPrice,
                 'renewed_review_required' => true,
@@ -496,12 +544,46 @@ class PosReturnApprovalPreviewPlannerService
 
         $checkoutSale = $checkoutSales->get((int) $line->sale_id);
         if (! $checkoutSale) {
-            $blockers[] = $this->message('checkout_sale_missing', 'Checkout sale sumber tidak ditemukan untuk baris retur ini.', [
-                'pos_return_line_id' => $line->id,
-                'sale_id' => $line->sale_id,
-            ]);
+            // If the line already points at a generated replacement sale (e.g., created with
+            // effective current fulfillment context), verify that its dispatch_detail belongs
+            // to a completed replacement line of this checkout/transaction.
+            $isProvenReplacementSale = false;
+            if ($line->dispatch_detail_id) {
+                $candidateDispatch = DispatchDetail::find($line->dispatch_detail_id);
+                if ($candidateDispatch && $candidateDispatch->pos_return_line_id && (int) $candidateDispatch->sale_id === (int) $line->sale_id) {
+                    $isProvenReplacementSale = PosReturnLine::query()
+                        ->where('id', (int) $candidateDispatch->pos_return_line_id)
+                        ->whereHas('posReturn', function ($q) use ($posReturn) {
+                            $q->where('status', PosReturn::STATUS_COMPLETED)
+                                ->where('is_reversed', false);
+                            if ($posReturn->pos_checkout_id) {
+                                $q->where('pos_checkout_id', $posReturn->pos_checkout_id);
+                            } else {
+                                $q->where('pos_transaction_id', $posReturn->pos_transaction_id);
+                            }
+                        })
+                        ->exists();
+                }
+            }
 
-            return ['blockers' => $blockers, 'warnings' => $warnings, 'info' => $info, 'entries' => []];
+            if (! $isProvenReplacementSale) {
+                $blockers[] = $this->message('checkout_sale_missing', 'Checkout sale sumber tidak ditemukan untuk baris retur ini.', [
+                    'pos_return_line_id' => $line->id,
+                    'sale_id' => $line->sale_id,
+                ]);
+
+                return ['blockers' => $blockers, 'warnings' => $warnings, 'info' => $info, 'entries' => []];
+            }
+        }
+
+        if ($fulfillmentError !== null) {
+            $errorCode = str_contains($fulfillmentError, 'component_replacement_in_flight')
+                ? 'component_replacement_in_flight'
+                : 'serial_lineage_invalid';
+            $blockers[] = $this->message($errorCode, $fulfillmentError, [
+                'pos_return_line_id' => $line->id,
+                'returned_serial_id' => $line->returned_serial_id,
+            ]);
         }
 
         // 3.1/3.3: a non-serial product_replacement line is note-only —
@@ -515,6 +597,43 @@ class PosReturnApprovalPreviewPlannerService
 
         if ($isNoteOnlyReplacement) {
             $dispatchResolution = ['dispatch_detail' => null, 'source' => 'not_applicable_note_only', 'blockers' => [], 'info' => []];
+        } elseif ($useResolvedContext && ($fulfillmentContext['dispatch_detail'] ?? null) instanceof DispatchDetail) {
+            $provenDispatch = $fulfillmentContext['dispatch_detail'];
+            $provenBlockers = [];
+            $provenInfo = [];
+
+            if ((int) $provenDispatch->sale_id !== (int) $effectiveSale->id
+                || (int) $provenDispatch->product_id !== (int) $line->product_id
+                || ($provenDispatch->sale_detail_id && (int) $provenDispatch->sale_detail_id !== (int) $effectiveSaleDetail->id)
+            ) {
+                $provenBlockers[] = $this->message('dispatch_context_mismatch', 'Dispatch detail pengganti tidak cocok dengan sale atau produk sumber saat ini.', [
+                    'pos_return_line_id' => $line->id,
+                    'dispatch_detail_id' => $provenDispatch->id,
+                ]);
+            } elseif ($line->returnedSerial instanceof ProductSerialNumber
+                && $line->returnedSerial->dispatch_detail_id
+                && (int) $line->returnedSerial->dispatch_detail_id !== (int) $provenDispatch->id
+            ) {
+                $provenBlockers[] = $this->message('dispatch_context_mismatch', 'Dispatch detail pada serial yang diretur tidak cocok dengan konteks penggantian saat ini.', [
+                    'pos_return_line_id' => $line->id,
+                    'dispatch_detail_id' => $line->returnedSerial->dispatch_detail_id,
+                    'expected_dispatch_detail_id' => $provenDispatch->id,
+                ]);
+            } else {
+                $provenInfo[] = $this->message('dispatch_resolved_from_replacement_lineage', 'Dispatch detail ditentukan dari konteks pemenuhan penggantian serial saat ini.', [
+                    'pos_return_line_id' => $line->id,
+                    'dispatch_detail_id' => $provenDispatch->id,
+                    'effective_sale_id' => $effectiveSale->id,
+                    'effective_sale_detail_id' => $effectiveSaleDetail->id,
+                ]);
+            }
+
+            $dispatchResolution = [
+                'dispatch_detail' => $provenBlockers === [] ? $provenDispatch : null,
+                'source' => 'replacement_lineage_context',
+                'blockers' => $provenBlockers,
+                'info' => $provenInfo,
+            ];
         } else {
             $dispatchResolution = $this->resolveDispatchDetail($line, $saleDetail);
         }
@@ -601,14 +720,19 @@ class PosReturnApprovalPreviewPlannerService
             }
         }
 
-        $sourceSettingId = (int) ($line->source_setting_id ?: $checkoutSale->source_setting_id);
-        $sourceLocationId = (int) ($dispatchDetail?->location_id ?: $line->source_location_id ?: $checkoutSale->source_location_id);
-        $taxId = $line->tax_id ?? $dispatchDetail?->tax_id ?? $saleDetail->tax_id;
+        if ($useResolvedContext) {
+            $sourceSettingId = (int) ($fulfillmentContext['setting_id'] ?: $effectiveSale->setting_id);
+            $sourceLocationId = (int) ($fulfillmentContext['location_id'] ?: $dispatchDetail?->location_id ?: $line->source_location_id);
+        } else {
+            $sourceSettingId = (int) ($line->source_setting_id ?: ($checkoutSale?->source_setting_id ?: $effectiveSale->setting_id));
+            $sourceLocationId = (int) ($dispatchDetail?->location_id ?: $line->source_location_id ?: $checkoutSale?->source_location_id);
+        }
+        $taxId = $line->tax_id ?? $dispatchDetail?->tax_id ?? $effectiveSaleDetail->tax_id;
         $replacementPreview = $this->buildReplacementPreviewContext(
             $posReturn,
             $line,
-            $sale,
-            $saleDetail,
+            $effectiveSale,
+            $effectiveSaleDetail,
             $sourceSettingId,
             $sourceLocationId,
         );
@@ -617,7 +741,7 @@ class PosReturnApprovalPreviewPlannerService
         // Bundled product replacements use the source sale detail commercial amount
         // because the POS return snapshot may still carry the original bundle list price.
         $detailAmount = ($line->resolution === PosReturnLine::RESOLUTION_PRODUCT_REPLACEMENT)
-            ? $this->resolveReplacementCommercialAmount($line, $saleDetail)
+            ? $this->resolveReplacementCommercialAmount($line, $effectiveSaleDetail)
             : (float) $line->line_total;
 
         // 3.1: a component line (real, persisted PosReturnLine created by
@@ -685,8 +809,12 @@ class PosReturnApprovalPreviewPlannerService
             'included_components' => $bundleScopeResult['included_components'] ?? [],
             'retained_components' => $bundleScopeResult['retained_components'] ?? [],
             'retained_charges_total' => (float) ($bundleScopeResult['retained_charges_total'] ?? 0),
-            'sale_detail_id' => (int) $line->sale_detail_id,
+            'sale_detail_id' => (int) $effectiveSaleDetail->id,
             'dispatch_detail_id' => $dispatchDetail?->id,
+            'original_sale_id' => (int) $line->sale_id,
+            'original_sale_detail_id' => (int) $line->sale_detail_id,
+            'original_dispatch_detail_id' => $line->dispatch_detail_id ? (int) $line->dispatch_detail_id : null,
+            'effective_fulfillment_resolved' => $useResolvedContext,
             'dispatch_resolution' => $dispatchResolution['source'],
             'source_setting_id' => $sourceSettingId,
             'source_setting_name' => $this->settingName($sourceSettingId),
@@ -751,11 +879,11 @@ class PosReturnApprovalPreviewPlannerService
 
         $entries = [[
             'group' => $this->makePlannedGroup(
-                $sale,
+                $effectiveSale,
                 $sourceSettingId,
                 $sourceLocationId,
                 $taxId,
-                $posReturn->saleReturns->where('sale_id', $line->sale_id)->pluck('reference')->filter()->values()->all()
+                $posReturn->saleReturns->where('sale_id', $effectiveSale->id)->pluck('reference')->filter()->values()->all()
             ),
             'detail' => $detail,
         ]];

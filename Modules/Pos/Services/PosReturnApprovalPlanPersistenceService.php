@@ -87,7 +87,8 @@ class PosReturnApprovalPlanPersistenceService
                 $line = $posReturn->lines->firstWhere('id', (int) ($plannedDetail['pos_return_line_id'] ?? 0));
                 if ($line && (int) ($line->returned_serial_id ?? 0) > 0) {
                     $serialId = (int) $line->returned_serial_id;
-                    $dispatchDetailId = (int) ($line->dispatch_detail_id ?? 0);
+                    $dispatchDetailId = (int) ($plannedDetail['dispatch_detail_id'] ?? $line->dispatch_detail_id ?? 0);
+                    $originalDispatchDetailId = (int) ($plannedDetail['original_dispatch_detail_id'] ?? $line->dispatch_detail_id ?? 0);
 
                     if ($dispatchDetailId <= 0) {
                         throw new \RuntimeException('Lineage pengiriman sumber untuk serial tidak valid.');
@@ -96,6 +97,8 @@ class PosReturnApprovalPlanPersistenceService
                     $parentClaims->push([
                         'serial_id' => $serialId,
                         'dispatch_detail_id' => $dispatchDetailId,
+                        'original_dispatch_detail_id' => $originalDispatchDetailId > 0 ? $originalDispatchDetailId : $dispatchDetailId,
+                        'effective_fulfillment_resolved' => ! empty($plannedDetail['effective_fulfillment_resolved']),
                     ]);
                 }
             }
@@ -123,24 +126,38 @@ class PosReturnApprovalPlanPersistenceService
         if ($parentClaims->isNotEmpty()) {
             foreach ($parentClaims as $claim) {
                 $dispatchDetailId = (int) $claim['dispatch_detail_id'];
+                $originalDispatchDetailId = (int) ($claim['original_dispatch_detail_id'] ?? $dispatchDetailId);
                 $serialId = (int) $claim['serial_id'];
-                if ($dispatchDetailId > 0 && $serialId > 0) {
-                    $originalSerialIds = app(\Modules\Pos\Services\PosReturnSubmissionService::class)->resolveOriginalSerialIdsForDispatch($dispatchDetailId);
+                if ($originalDispatchDetailId > 0 && $serialId > 0) {
+                    $originalSerialIds = app(\Modules\Pos\Services\PosReturnSubmissionService::class)->resolveOriginalSerialIdsForDispatch($originalDispatchDetailId);
                     if (! empty($originalSerialIds)) {
                         $heldSerialIds = [];
+                        $matchedContext = null;
                         foreach ($originalSerialIds as $origId) {
                             try {
-                                $heldSerialIds[] = app(\Modules\Pos\Services\PosReturnSerialReplacementChainResolver::class)->resolveCurrentHeldSerial(
+                                $ctx = app(\Modules\Pos\Services\PosReturnSerialReplacementChainResolver::class)->resolveCurrentFulfillmentContext(
                                     (int) $origId,
                                     $posReturn->pos_checkout_id,
                                     $posReturn->pos_transaction_id,
-                                    $dispatchDetailId
+                                    $originalDispatchDetailId,
+                                    $posReturn->id,
+                                    false
                                 );
+                                $heldSerialIds[] = (int) $ctx['serial_id'];
+                                if ((int) $ctx['serial_id'] === $serialId) {
+                                    $matchedContext = $ctx;
+                                }
                             } catch (\Exception $e) {
                             }
                         }
                         if (! empty($heldSerialIds) && ! in_array($serialId, $heldSerialIds, true)) {
                             throw new \RuntimeException('Serial yang diretur sudah diganti oleh serial lain dan tidak lagi dipegang oleh pelanggan.');
+                        }
+                        if ($matchedContext !== null
+                            && ! empty($matchedContext['has_proven_replacement_dispatch'])
+                            && (int) ($matchedContext['dispatch_detail_id'] ?? 0) !== $dispatchDetailId
+                        ) {
+                            throw new \RuntimeException('Konteks pengiriman serial pada rencana persetujuan sudah tidak sesuai dengan pemenuhan saat ini.');
                         }
                     }
                 }
@@ -150,9 +167,13 @@ class PosReturnApprovalPlanPersistenceService
                 ->where('pos_return_id', '!=', $posReturn->id)
                 ->where(function ($query) use ($parentClaims) {
                     foreach ($parentClaims as $claim) {
-                        $query->orWhere(function ($q) use ($claim) {
+                        $dispatchIdsToCheck = array_values(array_unique(array_filter([
+                            (int) $claim['dispatch_detail_id'],
+                            (int) ($claim['original_dispatch_detail_id'] ?? 0),
+                        ])));
+                        $query->orWhere(function ($q) use ($claim, $dispatchIdsToCheck) {
                             $q->where('returned_serial_id', $claim['serial_id'])
-                                ->where('dispatch_detail_id', $claim['dispatch_detail_id']);
+                                ->whereIn('dispatch_detail_id', $dispatchIdsToCheck);
                         });
                     }
                 })
@@ -302,10 +323,28 @@ class PosReturnApprovalPlanPersistenceService
                 ]);
 
                 if (($plannedDetail['row_type'] ?? 'parent') === 'parent' && $line) {
-                    $line->update([
+                    $lineUpdates = [
                         'sale_return_id' => $saleReturn->id,
                         'sale_return_detail_id' => $saleReturnDetail->id,
-                    ]);
+                    ];
+
+                    if (! empty($plannedDetail['effective_fulfillment_resolved'])) {
+                        $lineMeta = is_array($line->line_meta) ? $line->line_meta : [];
+                        $lineMeta['original_sale_id'] = $lineMeta['original_sale_id'] ?? (int) $line->sale_id;
+                        $lineMeta['original_sale_detail_id'] = $lineMeta['original_sale_detail_id'] ?? (int) $line->sale_detail_id;
+                        $lineMeta['original_dispatch_detail_id'] = $lineMeta['original_dispatch_detail_id'] ?? ($line->dispatch_detail_id ? (int) $line->dispatch_detail_id : null);
+                        $lineMeta['original_source_setting_id'] = $lineMeta['original_source_setting_id'] ?? ($line->source_setting_id ? (int) $line->source_setting_id : null);
+                        $lineMeta['original_source_location_id'] = $lineMeta['original_source_location_id'] ?? ($line->source_location_id ? (int) $line->source_location_id : null);
+
+                        $lineUpdates['sale_id'] = (int) $sale->id;
+                        $lineUpdates['sale_detail_id'] = (int) ($plannedDetail['sale_detail_id'] ?? $line->sale_detail_id);
+                        $lineUpdates['dispatch_detail_id'] = $plannedDetail['dispatch_detail_id'] ?? $line->dispatch_detail_id;
+                        $lineUpdates['source_setting_id'] = (int) ($plannedDetail['source_setting_id'] ?? $header['setting_id'] ?? $line->source_setting_id);
+                        $lineUpdates['source_location_id'] = $plannedDetail['source_location_id'] ?? $header['location_id'] ?? $line->source_location_id;
+                        $lineUpdates['line_meta'] = $lineMeta;
+                    }
+
+                    $line->update($lineUpdates);
                 }
             }
         }

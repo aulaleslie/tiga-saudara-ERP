@@ -2645,19 +2645,35 @@ class PosReturnSubmissionService
 
         if (! empty($originalSerialIds)) {
             $heldSerialIds = [];
+            $errors = [];
             foreach ($originalSerialIds as $origId) {
                 try {
-                    $heldSerialIds[] = $this->serialChainResolver->resolveCurrentHeldSerial(
+                    $ctx = $this->serialChainResolver->resolveCurrentFulfillmentContext(
                         (int) $origId,
                         $posCheckoutId,
                         $posTransactionId,
-                        $dispatchDetailId
+                        $dispatchDetailId,
+                        null,
+                        false
                     );
-                } catch (\Exception $e) {
+                    $heldSerialIds[] = (int) $ctx['serial_id'];
+                } catch (\Throwable $e) {
+                    $errors[(int) $origId] = $e;
                 }
             }
 
-            if (! empty($heldSerialIds) && ! in_array($returnedSerialId, $heldSerialIds, true)) {
+            if (in_array($returnedSerialId, $heldSerialIds, true)) {
+                return;
+            }
+
+            if (! empty($errors)) {
+                if (isset($errors[$returnedSerialId])) {
+                    throw $errors[$returnedSerialId];
+                }
+                throw reset($errors);
+            }
+
+            if (! empty($heldSerialIds)) {
                 throw new \Exception('Serial yang diretur sudah diganti oleh serial lain dan tidak lagi dipegang oleh pelanggan.');
             }
         } else {
