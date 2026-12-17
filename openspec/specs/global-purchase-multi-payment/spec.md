@@ -44,7 +44,7 @@ The system SHALL provide `Pembayaran Pembelian Global` using the same columns, s
 - **AND** the paid card lists only eligible fully paid purchases that have an active payment within the displayed recent 30-day period
 
 ### Requirement: Dedicated cross-setting read-only purchase detail
-The system SHALL provide a dedicated global purchase-detail context that matches the normal purchase detail presentation, permits only defined inline metadata updates under existing edit authorization, and does not apply the active session setting restriction, while leaving the normal setting-scoped purchase-detail route unchanged.
+The system SHALL provide a dedicated global purchase-detail context that matches the normal purchase detail presentation, permits existing inline metadata updates and independently authorized document actions, and does not apply the active session setting restriction, while leaving the normal setting-scoped purchase-detail route unchanged.
 
 #### Scenario: User opens a purchase belonging to another setting
 - **WHEN** an authorized user selects a base-eligible paid or payable purchase whose `setting_id` differs from the active session setting
@@ -64,8 +64,14 @@ The system SHALL provide a dedicated global purchase-detail context that matches
 - **AND** a direct or tampered inline update request is forbidden
 
 #### Scenario: Unrelated purchase mutations remain unavailable
+- **WHEN** a global-payment viewer lacks independent document-business access or the required document action permission
+- **THEN** unrelated purchase mutation controls remain absent and direct requests are denied
+- **AND** existing separately authorized inline metadata and payment capabilities remain available
+
+#### Scenario: Purchase actions require independent document authority
 - **WHEN** an authorized user views a purchase through the global detail context
-- **THEN** full update, delete, approval, receiving, duplication, archive, and attachment-management controls are absent
+- **THEN** full update, delete, approval, receiving, correction, duplication, archive, and attachment-management controls are available only with the corresponding document-business access, action permission, and lifecycle eligibility
+- **AND** global-payment access alone grants none of those additional capabilities
 - **AND** payment creation is available only when the purchase has a positive current live outstanding balance and the user has `purchasePayments.create`
 - **AND** a fully paid purchase remains inspectable but cannot open or submit a new payment
 
@@ -78,6 +84,17 @@ The system SHALL provide a dedicated global purchase-detail context that matches
 - **WHEN** a user requests an existing normal purchase-detail or inline-edit context for a purchase outside the active setting
 - **THEN** the existing setting ownership guard continues to reject the request
 - **AND** global access is granted only through the dedicated authorized global context
+
+#### Scenario: Detail-origin global payment returns to the purchase
+- **WHEN** an authorized user successfully submits a global multi-payment form launched from a purchase detail
+- **THEN** the response returns to the originating purchase detail in its authorized scoped or global context
+- **AND** other allocated purchases do not replace the return target
+
+#### Scenario: Projection context retains its source restriction
+- **WHEN** a user opens a purchase detail from a product projection drilldown
+- **THEN** the existing product contribution restriction is revalidated
+- **AND** additional document actions require independent business and action authority
+- **AND** general detail access does not turn an approved unreceived purchase into a payment candidate
 
 ### Requirement: Sample-inspired supplier multi-payment interface
 The system SHALL present a supplier payment form using the existing ERP Bootstrap/CoreUI conventions and supported purchase-payment fields.

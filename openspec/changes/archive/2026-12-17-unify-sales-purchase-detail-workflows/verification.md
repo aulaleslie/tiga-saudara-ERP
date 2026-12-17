@@ -32,3 +32,7 @@
 - Untouched unrelated files (e.g., `backup/database-backup-b.zip`) remain untouched.
 - POS checkout and Sales/Purchase Return workflows were not modified.
 - Global-payment eligibility scopes (`globalPaymentEligible()->whereNull('archived_at')`) and Purchase projection source restrictions (`ApprovedOutstandingPurchaseLinesQuery`) remain unchanged.
+
+## Subsequent user confirmation — 2026-12-17
+
+The user confirmed that the remaining verification, including the browser pass in task 6.2, had been completed and requested that the task be marked complete. The earlier Browser Pass Note describes only the previous headless agent session. No browser-check waiver is being used. Detailed external routes or execution logs were not supplied in this confirmation.

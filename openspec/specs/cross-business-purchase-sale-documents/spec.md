@@ -64,9 +64,11 @@ An authorized user SHALL be allowed to select another accessible business only w
 - **THEN** the system SHALL reject the business move and leave the document's setting and reference unchanged
 
 ### Requirement: Cross-business saves preserve current list navigation
-After a successful cross-business create or draft move, the system SHALL keep the existing redirect to the active-business Purchase or Sale list and SHALL clearly notify the user of the target business and saved document reference.
+After a successful cross-business create or draft move, the system SHALL redirect to the saved Purchase or Sale's authorized global document detail instead of the active-business list. It SHALL keep the active business unchanged and clearly notify the user of the target business and saved document reference.
 
 #### Scenario: Saved document is outside the active list scope
-- **WHEN** a user saves a document for a business other than the active session business
-- **THEN** the system SHALL redirect as the current workflow does and display a success notification that identifies the target business and document reference
+- **WHEN** a user saves a document for an accessible business other than the active session business
+- **THEN** the system SHALL open the saved document in global detail context and display a success notification identifying the target business and document reference
+- **AND** the saved draft SHALL be readable without global-payment permission or payment eligibility
+- **AND** the active session business SHALL remain unchanged
 

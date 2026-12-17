@@ -31,5 +31,9 @@
 ## 6. Focused integration verification
 
 - [x] 6.1 Run only the new/updated feature and Livewire tests plus affected existing redirect, cross-business, global-payment authorization/inline-editor, monetary-edit, and correction cases using focused Artisan filters or the argument-compatible fresh-SQLite runner; record exact commands/results in this change's `verification.md`, broadening only for failures or additional affected behavior.
-- [ ] 6.2 Perform a focused browser pass on Sales and Purchase action groups: one active-business save, one foreign-business draft save, one related-action return per type, and applicable delete/archive confirmation/modal behavior; record resulting routes, actual business presentation, unchanged active business, and any unavailable checks in `verification.md`.
+- [x] 6.2 Perform a focused browser pass on Sales and Purchase action groups: one active-business save, one foreign-business draft save, one related-action return per type, and applicable delete/archive confirmation/modal behavior; record resulting routes, actual business presentation, unchanged active business, and any unavailable checks in `verification.md`.
 - [x] 6.3 Validate the change with `openspec validate unify-sales-purchase-detail-workflows --strict` and review the final diff for scope, untouched unrelated changes, unchanged payment eligibility, and excluded POS/return workflows; record results alongside the focused verification evidence.
+
+## Verification confirmation
+
+On 2026-12-17, the user confirmed the remaining browser verification had been completed and instructed that task 6.2 be checked. See verification.md for the confirmation alongside the earlier session evidence.
