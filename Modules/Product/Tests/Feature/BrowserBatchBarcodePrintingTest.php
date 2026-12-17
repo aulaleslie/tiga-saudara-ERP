@@ -1639,4 +1639,212 @@ class BrowserBatchBarcodePrintingTest extends TestCase
         $this->assertSame(2, $workspace->get('rows')[0]['quantity']);
         $this->assertSame(1, count($workspace->get('rows')));
     }
+
+    // --- 5. Quantity editing stability & raw draft validation ----------------
+
+    public function test_new_product_defaults_to_quantity_one_and_preserves_blank_draft_then_valid_entry(): void
+    {
+        $this->actingAsOperator();
+
+        $product = $this->makeProduct(['product_name' => 'Draft Qty Product']);
+        $this->setPrice($product, $this->settingA, 12500);
+
+        $component = Livewire::actingAs($this->operator)
+            ->test(BarcodeBatchWorkspace::class)
+            ->call('addProduct', ['id' => $product->id]);
+
+        $this->assertSame(1, $component->get('rows')[0]['quantity']);
+        $this->assertSame(1, $component->get('totalLabels'));
+
+        // Clear to blank draft — must NOT coerce back to 1
+        $component->set('rows.0.quantity', '');
+        $this->assertSame('', $component->get('rows')[0]['quantity']);
+        $this->assertSame(0, $component->get('totalLabels'));
+
+        // Enter valid quantity after blank pause
+        $component->set('rows.0.quantity', '12');
+        $this->assertSame('12', $component->get('rows')[0]['quantity']);
+        $this->assertSame(12, $component->get('totalLabels'));
+    }
+
+    public function test_valid_quantities_12_and_100_are_retained_without_reset(): void
+    {
+        $this->actingAsOperator();
+
+        $product = $this->makeProduct(['product_name' => 'Stable Qty Product']);
+        $this->setPrice($product, $this->settingA, 12500);
+
+        $component = Livewire::actingAs($this->operator)
+            ->test(BarcodeBatchWorkspace::class)
+            ->call('addProduct', ['id' => $product->id])
+            ->set('rows.0.quantity', 100);
+
+        $this->assertSame(100, $component->get('rows')[0]['quantity']);
+        $this->assertSame(100, $component->get('totalLabels'));
+
+        $component->set('rows.0.quantity', 12);
+        $this->assertSame(12, $component->get('rows')[0]['quantity']);
+        $this->assertSame(12, $component->get('totalLabels'));
+    }
+
+    public function test_invalid_draft_quantities_do_not_cause_arithmetic_failures_in_provisional_total(): void
+    {
+        $this->actingAsOperator();
+
+        $a = $this->makeProduct(['product_name' => 'Valid Row']);
+        $b = $this->makeProduct(['product_name' => 'Draft Row']);
+        $this->setPrice($a, $this->settingA, 12500);
+        $this->setPrice($b, $this->settingA, 12500);
+
+        $component = Livewire::actingAs($this->operator)
+            ->test(BarcodeBatchWorkspace::class)
+            ->call('addProduct', ['id' => $a->id])
+            ->call('addProduct', ['id' => $b->id])
+            ->set('rows.0.quantity', 12);
+
+        foreach (['', '0', '-3', '1.5', 'abc', '101'] as $draft) {
+            $component->set('rows.1.quantity', $draft);
+            $this->assertSame($draft, $component->get('rows')[1]['quantity']);
+            $this->assertSame(12, $component->get('totalLabels'));
+        }
+    }
+
+    public function test_duplicate_product_selection_does_not_coerce_invalid_draft_and_surfaces_error(): void
+    {
+        $this->actingAsOperator();
+
+        $product = $this->makeProduct(['product_name' => 'Merge Draft Product']);
+        $this->setPrice($product, $this->settingA, 12500);
+
+        $component = Livewire::actingAs($this->operator)
+            ->test(BarcodeBatchWorkspace::class)
+            ->call('addProduct', ['id' => $product->id])
+            ->set('rows.0.quantity', '')
+            ->call('addProduct', ['id' => $product->id]);
+
+        $this->assertSame('', $component->get('rows')[0]['quantity']);
+        $this->assertNotEmpty($component->get('batchErrors'));
+        $this->assertStringContainsString('Merge Draft Product', $component->get('batchErrors')[0]);
+    }
+
+    /**
+     * @dataProvider invalidRawDraftQuantityProvider
+     */
+    public function test_preview_and_print_reject_invalid_raw_draft_quantities_and_clear_stale_preview($invalidQuantity): void
+    {
+        $this->actingAsOperator();
+
+        $product = $this->makeProduct(['product_name' => 'Raw Draft Product']);
+        $this->setPrice($product, $this->settingA, 12500);
+
+        $component = Livewire::actingAs($this->operator)
+            ->test(BarcodeBatchWorkspace::class)
+            ->call('addProduct', ['id' => $product->id])
+            ->set('rows.0.quantity', 5)
+            ->call('preview');
+
+        $this->assertTrue($component->get('previewed'));
+        $this->assertCount(5, $component->get('previewLabels'));
+
+        // Set invalid raw draft and call preview
+        $component->set('rows.0.quantity', $invalidQuantity)
+            ->call('preview');
+
+        $this->assertFalse($component->get('previewed'));
+        $this->assertSame([], $component->get('previewLabels'));
+        $this->assertNotEmpty($component->get('batchErrors'));
+        $this->assertStringContainsString('Raw Draft Product', $component->get('batchErrors')[0]);
+
+        // Call print with the same invalid raw draft
+        $component->call('print')
+            ->assertNotDispatched('barcode-batch-ready')
+            ->assertDispatched('barcode-batch-invalid');
+
+        $this->assertFalse($component->get('previewed'));
+        $this->assertSame([], $component->get('previewLabels'));
+        $this->assertNotEmpty($component->get('batchErrors'));
+    }
+
+    public static function invalidRawDraftQuantityProvider(): array
+    {
+        return [
+            'blank' => [''],
+            'zero' => ['0'],
+            'negative' => ['-1'],
+            'fraction' => ['1.5'],
+            'non-numeric' => ['abc'],
+            'above 100' => ['101'],
+        ];
+    }
+
+    public function test_correcting_invalid_draft_to_12_succeeds_for_preview_and_print_with_matching_payload(): void
+    {
+        $this->actingAsOperator();
+
+        $product = $this->makeProduct(['product_name' => 'Corrected Product']);
+        $this->setPrice($product, $this->settingA, 12500);
+
+        $component = Livewire::actingAs($this->operator)
+            ->test(BarcodeBatchWorkspace::class)
+            ->call('addProduct', ['id' => $product->id])
+            ->set('rows.0.quantity', '')
+            ->call('preview');
+
+        $this->assertNotEmpty($component->get('batchErrors'));
+        $this->assertFalse($component->get('previewed'));
+
+        // Correct to 12 and preview
+        $component->set('rows.0.quantity', '12')
+            ->call('preview');
+
+        $this->assertSame([], $component->get('batchErrors'));
+        $this->assertTrue($component->get('previewed'));
+        $this->assertCount(12, $component->get('previewLabels'));
+        $this->assertSame(12, $component->get('totalLabels'));
+
+        // Print must dispatch ready and render matching hidden form payload
+        $component->call('print')
+            ->assertSet('batchErrors', [])
+            ->assertDispatched('barcode-batch-ready')
+            ->assertNotDispatched('barcode-batch-invalid')
+            ->assertSeeHtml('name="items[0][product_id]" value="' . $product->id . '"')
+            ->assertSeeHtml('name="items[0][quantity]" value="12"')
+            ->assertSeeHtml('id="barcode-quantity-' . $product->id . '"');
+    }
+
+    public function test_workspace_allows_total_200_and_rejects_total_201(): void
+    {
+        $this->actingAsOperator();
+
+        $a = $this->makeProduct(['product_name' => 'Cap A']);
+        $b = $this->makeProduct(['product_name' => 'Cap B']);
+        $c = $this->makeProduct(['product_name' => 'Cap C']);
+        foreach ([$a, $b, $c] as $product) {
+            $this->setPrice($product, $this->settingA, 12500);
+        }
+
+        $component = Livewire::actingAs($this->operator)
+            ->test(BarcodeBatchWorkspace::class)
+            ->call('addProduct', ['id' => $a->id])
+            ->call('addProduct', ['id' => $b->id])
+            ->set('rows.0.quantity', 100)
+            ->set('rows.1.quantity', 100)
+            ->call('preview');
+
+        $this->assertSame([], $component->get('batchErrors'));
+        $this->assertTrue($component->get('previewed'));
+        $this->assertCount(200, $component->get('previewLabels'));
+
+        // Adding 1 more label (total 201) must fail both preview and print
+        $component->call('addProduct', ['id' => $c->id])
+            ->call('preview');
+
+        $this->assertFalse($component->get('previewed'));
+        $this->assertNotEmpty($component->get('batchErrors'));
+        $this->assertStringContainsString('200', $component->get('batchErrors')[0]);
+
+        $component->call('print')
+            ->assertNotDispatched('barcode-batch-ready')
+            ->assertDispatched('barcode-batch-invalid');
+    }
 }

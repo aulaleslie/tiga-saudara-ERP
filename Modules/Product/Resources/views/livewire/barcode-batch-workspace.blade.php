@@ -54,10 +54,12 @@
                             <td class="align-middle" data-testid="barcode-sku-cell-{{ $row['product_id'] }}">{{ $row['product_code'] }}</td>
                             <td class="align-middle" data-testid="barcode-quantity-cell-{{ $row['product_id'] }}">
                                 <input type="number"
+                                       id="barcode-quantity-{{ $row['product_id'] }}"
+                                       wire:key="barcode-quantity-{{ $row['product_id'] }}"
                                        min="1"
                                        max="{{ \Modules\Product\Services\BarcodeBatchService::MAX_PER_PRODUCT }}"
                                        class="form-control"
-                                       wire:model.live.debounce.500ms="rows.{{ $index }}.quantity">
+                                       wire:model.live.blur="rows.{{ $index }}.quantity">
                             </td>
                             <td class="text-center align-middle" data-testid="barcode-remove-cell-{{ $row['product_id'] }}">
                                 <button type="button"
@@ -166,7 +168,9 @@
     <script>
         document.addEventListener('livewire:initialized', () => {
             @this.on('barcode-batch-ready', () => {
-                document.getElementById('barcode-batch-print-form')?.submit();
+                requestAnimationFrame(() => {
+                    document.getElementById('barcode-batch-print-form')?.submit();
+                });
             });
         });
     </script>

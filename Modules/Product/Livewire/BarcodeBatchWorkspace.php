@@ -11,7 +11,7 @@ use Modules\Product\Services\BarcodeBatchService;
 
 class BarcodeBatchWorkspace extends Component
 {
-    /** @var array<int, array{product_id:int, product_name:string, product_code:string, quantity:int}> */
+    /** @var array<int, array{product_id:int, product_name:string, product_code:string, quantity:int|string|null}> */
     public array $rows = [];
 
     public ?int $selectedSettingId = null;
@@ -56,7 +56,40 @@ class BarcodeBatchWorkspace extends Component
 
     public function getTotalLabelsProperty(): int
     {
-        return array_sum(array_column($this->rows, 'quantity'));
+        $total = 0;
+
+        foreach ($this->rows as $row) {
+            $parsed = $this->parseValidRowQuantity($row['quantity'] ?? null);
+            if ($parsed !== null) {
+                $total += $parsed;
+            }
+        }
+
+        return $total;
+    }
+
+    /**
+     * Parse a draft quantity into a valid integer within 1..MAX_PER_PRODUCT,
+     * or return null if the draft is blank, non-numeric, fractional, or out of bounds.
+     */
+    private function parseValidRowQuantity(mixed $raw): ?int
+    {
+        if (is_int($raw)) {
+            return ($raw >= 1 && $raw <= BarcodeBatchService::MAX_PER_PRODUCT) ? $raw : null;
+        }
+
+        if (is_string($raw)) {
+            $trimmed = trim($raw);
+            if ($trimmed === '' || ! preg_match('/^[0-9]+$/', $trimmed)) {
+                return null;
+            }
+
+            $value = (int) $trimmed;
+
+            return ($value >= 1 && $value <= BarcodeBatchService::MAX_PER_PRODUCT) ? $value : null;
+        }
+
+        return null;
     }
 
     public function addProduct($product): void
@@ -71,9 +104,25 @@ class BarcodeBatchWorkspace extends Component
 
         foreach ($this->rows as $index => $row) {
             if ($row['product_id'] === $productId) {
+                $currentQuantity = $this->parseValidRowQuantity($row['quantity'] ?? null);
+
+                if ($currentQuantity === null) {
+                    $this->batchErrors = [
+                        sprintf(
+                            'Jumlah label untuk %s (%s) harus berupa bilangan bulat 1–%d sebelum menambahkan produk ini lagi.',
+                            $row['product_name'],
+                            $row['product_code'],
+                            BarcodeBatchService::MAX_PER_PRODUCT
+                        ),
+                    ];
+                    $this->refreshProductPreviews();
+
+                    return;
+                }
+
                 $this->rows[$index]['quantity'] = min(
                     BarcodeBatchService::MAX_PER_PRODUCT,
-                    $row['quantity'] + 1
+                    $currentQuantity + 1
                 );
                 $this->refreshProductPreviews();
 
@@ -111,11 +160,6 @@ class BarcodeBatchWorkspace extends Component
 
     public function updatedRows(): void
     {
-        foreach ($this->rows as $index => $row) {
-            $quantity = (int) $row['quantity'];
-            $this->rows[$index]['quantity'] = max(1, min(BarcodeBatchService::MAX_PER_PRODUCT, $quantity));
-        }
-
         $this->resetPreview();
     }
 
@@ -176,6 +220,30 @@ class BarcodeBatchWorkspace extends Component
     }
 
     /**
+     * Build an actionable validation message for an invalid raw draft quantity.
+     */
+    private function describeQuantityError(mixed $raw, string $productLabel): string
+    {
+        if ($raw === null || (is_string($raw) && trim($raw) === '')) {
+            return "Jumlah label untuk {$productLabel} wajib diisi.";
+        }
+
+        if (is_int($raw) || (is_string($raw) && preg_match('/^-?[0-9]+$/', trim($raw)))) {
+            $numeric = (int) (is_string($raw) ? trim($raw) : $raw);
+
+            if ($numeric < 1) {
+                return "Jumlah label untuk {$productLabel} harus minimal 1.";
+            }
+
+            if ($numeric > BarcodeBatchService::MAX_PER_PRODUCT) {
+                return "Jumlah label untuk {$productLabel} maksimal " . BarcodeBatchService::MAX_PER_PRODUCT . ' per produk.';
+            }
+        }
+
+        return "Jumlah label untuk {$productLabel} harus berupa bilangan bulat 1–" . BarcodeBatchService::MAX_PER_PRODUCT . '.';
+    }
+
+    /**
      * Validate the batch server-side. Returns the expanded labels, or null when
      * the batch is invalid — in which case `$batchErrors` explains why.
      *
@@ -191,7 +259,35 @@ class BarcodeBatchWorkspace extends Component
             return null;
         }
 
-        if ($this->totalLabels > BarcodeBatchService::MAX_TOTAL_LABELS) {
+        $quantityErrors = [];
+        $validatedItems = [];
+        $validatedTotal = 0;
+
+        foreach ($this->rows as $index => $row) {
+            $raw = $row['quantity'] ?? null;
+            $productLabel = $row['product_name'] . ' (' . $row['product_code'] . ')';
+            $parsed = $this->parseValidRowQuantity($raw);
+
+            if ($parsed === null) {
+                $quantityErrors[] = $this->describeQuantityError($raw, $productLabel);
+                continue;
+            }
+
+            $this->rows[$index]['quantity'] = $parsed;
+            $validatedTotal += $parsed;
+            $validatedItems[] = [
+                'product_id' => $row['product_id'],
+                'quantity' => $parsed,
+            ];
+        }
+
+        if ($quantityErrors !== []) {
+            $this->batchErrors = $quantityErrors;
+
+            return null;
+        }
+
+        if ($validatedTotal > BarcodeBatchService::MAX_TOTAL_LABELS) {
             $this->batchErrors = [
                 'Total label melebihi batas ' . BarcodeBatchService::MAX_TOTAL_LABELS . ' label per batch.',
             ];
@@ -207,13 +303,7 @@ class BarcodeBatchWorkspace extends Component
             return null;
         }
 
-        $result = $service->expand(
-            array_map(fn ($row) => [
-                'product_id' => $row['product_id'],
-                'quantity' => $row['quantity'],
-            ], $this->rows),
-            $resolved['setting_id']
-        );
+        $result = $service->expand($validatedItems, $resolved['setting_id']);
 
         if ($result['errors'] !== []) {
             $this->batchErrors = $result['errors'];
