@@ -161,16 +161,18 @@
                             </div>
                             <input type="text"
                                    x-ref="searchInput"
-                                   wire:model.live.debounce.400ms="search"
+                                   wire:model="search"
+                                   wire:keydown.enter.prevent="applyFilters"
                                    class="form-control cbsi-field-height"
                                    placeholder="Cari nama, kode, barcode, atau serial...">
-                            @if($search)
-                                <div class="input-group-append">
-                                    <button class="btn btn-outline-secondary cbsi-field-height" type="button" wire:click="clearSearch" title="Hapus pencarian">
-                                        <i class="bi bi-x"></i>
-                                    </button>
-                                </div>
-                            @endif
+                            <div class="input-group-append" x-show="$wire.search && $wire.search.length > 0" x-cloak>
+                                <button class="btn btn-outline-secondary cbsi-field-height"
+                                        type="button"
+                                        x-on:click="$wire.set('search', '', false); if ($refs.searchInput) { $refs.searchInput.value = ''; $refs.searchInput.focus(); }"
+                                        title="Hapus pencarian">
+                                    <i class="bi bi-x"></i>
+                                </button>
+                            </div>
                         </div>
                     </div>
 
