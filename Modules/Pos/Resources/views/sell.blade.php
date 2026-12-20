@@ -176,10 +176,13 @@
             const reduceQtyNewInput = document.getElementById('pos-reduce-qty-new');
             const reduceQtyError = document.getElementById('pos-reduce-qty-error');
             const reduceQtyReason = document.getElementById('pos-reduce-qty-reason');
+            const reduceQtyReasonGroup = document.getElementById('pos-reduce-qty-reason-group');
             const reduceQtySubmit = document.getElementById('pos-reduce-qty-submit');
             let pendingReduceLineId = null;
             let pendingReduceCurrentQty = null;
             let pendingReduceButton = null;
+            let pendingReduceRoute = 'queue';
+            let pendingReduceProductName = '';
 
             // Unit Selection Modal elements
             const unitSelectionModal = document.getElementById('pos-unit-selection-modal');
@@ -211,6 +214,7 @@
                 input: document.getElementById('pos-line-unit-price-override-new'),
                 error: document.getElementById('pos-line-unit-price-override-error'),
                 reason: document.getElementById('pos-line-unit-price-override-reason'),
+                reasonGroup: document.getElementById('pos-line-unit-price-override-reason-group'),
                 submit: document.getElementById('pos-line-unit-price-override-submit'),
             };
 
@@ -221,13 +225,14 @@
                 input: document.getElementById('pos-line-total-override-new'),
                 error: document.getElementById('pos-line-total-override-error'),
                 reason: document.getElementById('pos-line-total-override-reason'),
+                reasonGroup: document.getElementById('pos-line-total-override-reason-group'),
                 submit: document.getElementById('pos-line-total-override-submit'),
             };
 
             // Pending edit state, kept per action.
             const overrideEditState = {
-                LINE_UNIT_PRICE_OVERRIDE: { lineId: null, currentValue: null, button: null },
-                LINE_TOTAL_OVERRIDE: { lineId: null, currentValue: null, button: null },
+                LINE_UNIT_PRICE_OVERRIDE: { lineId: null, currentValue: null, button: null, route: 'direct', productName: '' },
+                LINE_TOTAL_OVERRIDE: { lineId: null, currentValue: null, button: null, route: 'direct', productName: '' },
             };
 
             const ROW_OVERRIDE_CONTROLS = [
@@ -266,13 +271,14 @@
             ];
 
             ROW_OVERRIDE_CONTROLS.forEach((control) => {
-                control.openModal = (line, lineId, button) => {
+                control.openModal = (line, lineId, button, route = 'direct') => {
                     const currentValue = control.currentValueOf(line);
+                    const productName = line.product_name || '';
 
-                    overrideEditState[control.actionType] = { lineId, currentValue, button };
+                    overrideEditState[control.actionType] = { lineId, currentValue, button, route, productName };
 
                     if (control.els.product) {
-                        control.els.product.textContent = line.product_name || '';
+                        control.els.product.textContent = productName;
                     }
                     if (control.els.current) {
                         control.els.current.textContent = formatPrice(currentValue);
@@ -283,11 +289,15 @@
                     if (control.els.reason) {
                         control.els.reason.value = '';
                     }
+                    if (control.els.reasonGroup) {
+                        control.els.reasonGroup.classList.toggle('d-none', route === 'otp');
+                    }
                     if (control.els.error) {
                         control.els.error.textContent = '';
                         control.els.error.style.display = 'none';
                     }
                     if (control.els.submit) {
+                        control.els.submit.textContent = route === 'otp' ? 'Lanjut ke OTP' : 'Terapkan';
                         // Starts disabled: the field equals the current value.
                         control.els.submit.disabled = true;
                     }
@@ -846,8 +856,299 @@
                 return body;
             }
 
+            const SCOPED_FAST_OTP_ACTIONS = new Set([
+                'QTY_REDUCE',
+                'LINE_REMOVE',
+                'CART_CLEAR',
+                'LINE_UNIT_PRICE_OVERRIDE',
+                'LINE_TOTAL_OVERRIDE',
+            ]);
+
             const ApprovalManager = window.ApprovalManager = {
-                async wrapAction(btn, originalText, actionType, targetType, targetId, payload, actionFn) {
+                isScopedFastOtpAction(actionType) {
+                    return SCOPED_FAST_OTP_ACTIONS.has(String(actionType || '').toUpperCase());
+                },
+
+                clearLinePendingApproval(lineId, actionType) {
+                    const normalizedAction = String(actionType || '').toUpperCase();
+                    if (!lineId || !normalizedAction || !clientPendingApprovals[lineId]) {
+                        return;
+                    }
+                    delete clientPendingApprovals[lineId][normalizedAction];
+                    if (Object.keys(clientPendingApprovals[lineId]).length === 0) {
+                        delete clientPendingApprovals[lineId];
+                    }
+                },
+
+                async chooseApprovalRoute(actionLabel) {
+                    if (!window.PosActionOtpModal || typeof Swal === 'undefined') {
+                        return 'queue';
+                    }
+
+                    const result = await Swal.fire({
+                        title: 'Pilih Metode Persetujuan',
+                        text: `Pilih metode persetujuan untuk ${actionLabel || 'tindakan ini'}:`,
+                        icon: 'question',
+                        showDenyButton: true,
+                        showCancelButton: true,
+                        confirmButtonText: 'Dengan OTP',
+                        denyButtonText: 'Tanpa OTP',
+                        cancelButtonText: 'Batal',
+                    });
+
+                    if (result.isConfirmed) {
+                        return 'otp';
+                    }
+                    if (result.isDenied) {
+                        return 'queue';
+                    }
+                    return null;
+                },
+
+                applyPendingButtonState(btn, requestId) {
+                    if (!btn || !requestId) {
+                        return;
+                    }
+                    btn.setAttribute('data-approval-pending', requestId);
+                    btn.setAttribute('data-approval-request-id', requestId);
+                    if (btn.tagName === 'BUTTON') {
+                        btn.textContent = 'Periksa Persetujuan';
+                        btn.classList.remove('btn-danger', 'btn-outline-danger', 'btn-success');
+                        btn.classList.add('btn-warning');
+                    } else {
+                        btn.classList.add('border-warning');
+                    }
+                },
+
+                async reconcileAfterExecutionFailure(btn, originalText, requestId, actionType, errorMessage, targetType = '', targetId = null) {
+                    const reasonText = errorMessage ? ` (${errorMessage})` : '';
+                    setCartStatus(
+                        `Persetujuan OTP berhasil, tetapi eksekusi gagal${reasonText}. Keranjang dimuat ulang untuk pemeriksaan.`,
+                        'text-danger',
+                        true
+                    );
+
+                    let authoritativeSnapshot = null;
+                    try {
+                        const cartRes = await jsonRequest(cartShowEndpoint, 'GET');
+                        const snapshot = cartRes && (cartRes.cart_snapshot || cartRes);
+                        if (snapshot && Array.isArray(snapshot.lines)) {
+                            authoritativeSnapshot = snapshot;
+                            renderCart(snapshot);
+                        }
+                    } catch (e) {
+                        // Keep current view if refresh fails
+                    }
+
+                    if (!requestId) {
+                        return;
+                    }
+
+                    try {
+                        const statusRes = await jsonRequest('/pos/sell/approval-requests/' + requestId, 'GET');
+                        const state = String(statusRes && (statusRes.state || statusRes.status) || '').toLowerCase();
+                        if (state === 'approved' && (statusRes.approval_token || statusRes.token)) {
+                            const liveBtn = (btn && btn.isConnected)
+                                ? btn
+                                : document.querySelector(`[data-approval-pending="${requestId}"], [data-approval-request-id="${requestId}"]`);
+                            if (liveBtn) {
+                                liveBtn.removeAttribute('data-approval-pending');
+                                liveBtn.setAttribute('data-approval-token', statusRes.approval_token || statusRes.token);
+                                if (liveBtn.tagName === 'BUTTON') {
+                                    liveBtn.textContent = 'Lanjutkan / Batalkan';
+                                    liveBtn.classList.remove('btn-warning', 'btn-danger', 'btn-outline-danger');
+                                    liveBtn.classList.add('btn-success');
+                                } else {
+                                    liveBtn.classList.remove('border-warning');
+                                    liveBtn.classList.add('border-success');
+                                }
+                            }
+                        } else if (state && state !== 'pending') {
+                            if (targetType === 'pos_cart_line' && targetId) {
+                                this.clearLinePendingApproval(targetId, actionType);
+                            }
+                            if (authoritativeSnapshot) {
+                                renderCart(authoritativeSnapshot);
+                            }
+                            const liveBtn = (btn && btn.isConnected)
+                                ? btn
+                                : document.querySelector(`[data-approval-pending="${requestId}"], [data-approval-request-id="${requestId}"]`);
+                            if (liveBtn) {
+                                this.resetBtn(liveBtn, originalText);
+                            }
+                        }
+                    } catch (e) {
+                        // Ignore reconciliation status error; user can still use Periksa
+                    }
+                },
+
+                async executeScopedApprovedAction(intent, otpRes) {
+                    const token = otpRes && (otpRes.approval_token || otpRes.token);
+                    if (!token) {
+                        await this.reconcileAfterExecutionFailure(
+                            intent.btn,
+                            intent.originalText,
+                            intent.requestId,
+                            intent.actionType,
+                            'Token persetujuan tidak tersedia.',
+                            intent.targetType,
+                            intent.targetId
+                        );
+                        return false;
+                    }
+
+                    try {
+                        await intent.actionFn(token);
+                        if (intent.targetType === 'pos_cart_line') {
+                            this.clearLinePendingApproval(intent.targetId, intent.actionType);
+                        }
+                        const liveBtn = (intent.btn && intent.btn.isConnected)
+                            ? intent.btn
+                            : document.querySelector(`[data-approval-pending="${intent.requestId}"], [data-approval-request-id="${intent.requestId}"]`);
+                        if (liveBtn) {
+                            this.resetBtn(liveBtn, intent.originalText);
+                        }
+                        return true;
+                    } catch (error) {
+                        await this.reconcileAfterExecutionFailure(
+                            intent.btn,
+                            intent.originalText,
+                            intent.requestId,
+                            intent.actionType,
+                            error && error.message ? error.message : 'Eksekusi ditolak.',
+                            intent.targetType,
+                            intent.targetId
+                        );
+                        return false;
+                    }
+                },
+
+                openScopedFastOtpModal(intent) {
+                    if (!window.PosActionOtpModal) {
+                        return;
+                    }
+
+                    window.PosActionOtpModal.open({
+                        mode: 'fast_execute',
+                        requestId: intent.requestId,
+                        actionType: intent.actionType,
+                        actionContext: intent.actionContext || null,
+                        submitLabel: 'Verifikasi & Jalankan',
+                        fallbackLabel: 'Tanpa OTP',
+                        onApproved: async (otpRes) => {
+                            await this.executeScopedApprovedAction(intent, otpRes);
+                        },
+                        onFallbackQueue: async () => {
+                            setCartStatus('Dialihkan ke Antrian Persetujuan. Klik "Periksa Persetujuan" untuk cek status.', 'text-warning');
+                            try {
+                                const cartRes = await jsonRequest(cartShowEndpoint, 'GET');
+                                const snapshot = cartRes && (cartRes.cart_snapshot || cartRes);
+                                if (snapshot && Array.isArray(snapshot.lines)) {
+                                    renderCart(snapshot);
+                                }
+                            } catch (e) {
+                                // Keep existing pending UI
+                            }
+                        },
+                    });
+                },
+
+                async startScopedOtpRequest(btn, originalText, actionType, targetType, targetId, payload, actionFn, options = {}) {
+                    try {
+                        const reqPayload = {
+                            action_type: actionType,
+                            target_type: targetType,
+                            target_id: targetId,
+                            payload: payload || {},
+                            reason: null,
+                        };
+                        const res = await jsonRequest('/pos/sell/approval-requests', 'POST', reqPayload);
+                        if (!res || !res.request_id) {
+                            return null;
+                        }
+
+                        const requestId = res.request_id;
+                        this.applyPendingButtonState(btn, requestId);
+
+                        if (targetType === 'pos_cart_line' && targetId) {
+                            if (!clientPendingApprovals[targetId]) {
+                                clientPendingApprovals[targetId] = {};
+                            }
+                            clientPendingApprovals[targetId][String(actionType).toUpperCase()] = Object.assign(
+                                { requestId: requestId, status: 'PENDING' },
+                                options.clientPendingMeta || {}
+                            );
+                        }
+
+                        if (res.cart_snapshot) {
+                            renderCart(res.cart_snapshot);
+                        }
+
+                        const intent = Object.freeze({
+                            btn: btn,
+                            originalText: originalText,
+                            requestId: requestId,
+                            actionType: String(actionType).toUpperCase(),
+                            targetType: targetType,
+                            targetId: targetId,
+                            actionFn: actionFn,
+                            actionContext: options.actionContext || null,
+                        });
+
+                        this.openScopedFastOtpModal(intent);
+                        return requestId;
+                    } catch (error) {
+                        setCartStatus(error.message || 'Gagal meminta persetujuan.', 'text-danger');
+                        this.resetBtn(btn, originalText);
+                        return null;
+                    }
+                },
+
+                async startScopedQueueRequest(btn, originalText, actionType, targetType, targetId, payload, reason = null, options = {}) {
+                    try {
+                        const reqPayload = {
+                            action_type: actionType,
+                            target_type: targetType,
+                            target_id: targetId,
+                            payload: payload || {},
+                            reason: reason && String(reason).trim() !== '' ? String(reason).trim() : null,
+                        };
+                        const res = await jsonRequest('/pos/sell/approval-requests', 'POST', reqPayload);
+                        if (!res || !res.request_id) {
+                            return null;
+                        }
+
+                        const requestId = res.request_id;
+                        this.applyPendingButtonState(btn, requestId);
+                        if (btn && btn.tagName === 'BUTTON') {
+                            setCartStatus('Permintaan dikirim. Klik "Periksa Persetujuan" untuk cek status.', 'text-warning');
+                        } else {
+                            setCartStatus('Permintaan dikirim. Ulangi aksi untuk memeriksa status persetujuan.', 'text-warning');
+                        }
+
+                        if (targetType === 'pos_cart_line' && targetId) {
+                            if (!clientPendingApprovals[targetId]) {
+                                clientPendingApprovals[targetId] = {};
+                            }
+                            clientPendingApprovals[targetId][String(actionType).toUpperCase()] = Object.assign(
+                                { requestId: requestId, status: 'PENDING' },
+                                options.clientPendingMeta || {}
+                            );
+                        }
+
+                        if (res.cart_snapshot) {
+                            renderCart(res.cart_snapshot);
+                        }
+
+                        return requestId;
+                    } catch (error) {
+                        setCartStatus(error.message || 'Gagal meminta persetujuan.', 'text-danger');
+                        this.resetBtn(btn, originalText);
+                        return null;
+                    }
+                },
+
+                async wrapAction(btn, originalText, actionType, targetType, targetId, payload, actionFn, options = {}) {
                     const pendingRequestId = btn.getAttribute('data-approval-pending');
                     if (pendingRequestId) {
                         await this.checkApproval(btn, originalText, pendingRequestId);
@@ -880,7 +1181,7 @@
                     } catch (error) {
                         const msg = error.message || '';
                         if (msg === 'APPROVAL_REQUIRED' || msg.includes('otorisasi') || msg.includes('APPROVAL')) {
-                            await this.requestApproval(btn, originalText, actionType, targetType, targetId, payload);
+                            await this.requestApproval(btn, originalText, actionType, targetType, targetId, payload, actionFn, options);
                             return false;
                         }
 
@@ -890,7 +1191,36 @@
                     }
                 },
 
-                async requestApproval(btn, originalText, actionType, targetType, targetId, payload) {
+                async requestApproval(btn, originalText, actionType, targetType, targetId, payload, actionFn = null, options = {}) {
+                    if (this.isScopedFastOtpAction(actionType)) {
+                        const route = await this.chooseApprovalRoute(options.actionLabel || originalText);
+                        if (!route) {
+                            return;
+                        }
+
+                        if (route === 'otp') {
+                            await this.startScopedOtpRequest(btn, originalText, actionType, targetType, targetId, payload, actionFn, options);
+                            return;
+                        }
+
+                        const { value: reasonInput, isDismissed } = await Swal.fire({
+                            title: 'Permintaan Persetujuan',
+                            text: 'Silakan masukkan alasan permintaan persetujuan (opsional):',
+                            input: 'textarea',
+                            inputPlaceholder: 'Tulis alasan di sini...',
+                            showCancelButton: true,
+                            confirmButtonText: 'Kirim Permintaan',
+                            cancelButtonText: 'Batal',
+                        });
+
+                        if (isDismissed) {
+                            return;
+                        }
+
+                        await this.startScopedQueueRequest(btn, originalText, actionType, targetType, targetId, payload, reasonInput, options);
+                        return;
+                    }
+
                     const { value: reasonInput, isDismissed } = await Swal.fire({
                         title: 'Permintaan Persetujuan',
                         text: 'Silakan masukkan alasan permintaan persetujuan (opsional):',
@@ -914,18 +1244,11 @@
                             reason: reasonInput.trim() || null,
                         };
                         const res = await jsonRequest('/pos/sell/approval-requests', 'POST', reqPayload);
-                        console.log('[requestApproval] Response received:', {request_id: res?.request_id, has_cart_snapshot: !!res?.cart_snapshot, cart_snapshot: res?.cart_snapshot});
                         if (res && res.request_id) {
-                            console.log('[requestApproval] Success! Request ID:', res.request_id);
-                            btn.setAttribute('data-approval-pending', res.request_id);
-                            btn.setAttribute('data-approval-request-id', res.request_id);
+                            this.applyPendingButtonState(btn, res.request_id);
                             if (btn.tagName === 'BUTTON') {
-                                btn.textContent = 'Periksa Persetujuan';
-                                btn.classList.remove('btn-danger', 'btn-outline-danger', 'btn-success');
-                                btn.classList.add('btn-warning');
                                 setCartStatus('Permintaan dikirim. Klik "Periksa Persetujuan" untuk cek status.', 'text-warning');
                             } else {
-                                btn.classList.add('border-warning');
                                 setCartStatus('Permintaan dikirim. Ulangi aksi untuk memeriksa status persetujuan.', 'text-warning');
                             }
                             if (res.cart_snapshot) {
@@ -952,8 +1275,6 @@
                                     });
                                 }
                             }
-                        } else {
-                            console.log('[requestApproval] No request_id in response:', res);
                         }
                     } catch (error) {
                         setCartStatus(error.message || 'Gagal meminta persetujuan.', 'text-danger');
@@ -3453,6 +3774,15 @@
                 clearCartButton.addEventListener('click', async function () {
                     const btn = this;
                     const originalText = 'Kosongkan Keranjang';
+                    const linesCount = Array.isArray(currentSnapshot && currentSnapshot.lines) ? currentSnapshot.lines.length : 0;
+                    const grandTotal = Number(currentSnapshot && currentSnapshot.totals && currentSnapshot.totals.grand_total || 0);
+                    const actionContext = {
+                        title: 'Kosongkan Keranjang',
+                        details: [
+                            { label: 'Jumlah Item', value: `${linesCount} baris` },
+                            { label: 'Total Keranjang', value: formatPrice(grandTotal) },
+                        ],
+                    };
                     
                     ApprovalManager.wrapAction(btn, originalText, 'CART_CLEAR', 'pos_session', window.posSessionId || 0, {}, async (token) => {
                         const payload = token ? { approval_token: token } : undefined;
@@ -3462,7 +3792,7 @@
                             resetProductSearchModalState();
                             setCartStatus('Keranjang dikosongkan.', 'text-success');
                         }
-                    });
+                    }, { actionLabel: 'Kosongkan Keranjang', actionContext });
                 });
             }
 
@@ -3665,6 +3995,16 @@
                     // For privileged users: reduction triggers approval workflow
                     // For non-privileged users: only increases reach here (decreases are blocked above)
                     if (newQty < prevQty) {
+                        const line = currentSnapshot && Array.isArray(currentSnapshot.lines)
+                            ? currentSnapshot.lines.find(l => Number(l.line_id) === lineId)
+                            : null;
+                        const actionContext = {
+                            title: 'Kurangi Jumlah',
+                            details: [
+                                { label: 'Produk', value: (line && line.product_name) || `Baris #${lineId}` },
+                                { label: 'Jumlah', value: `${prevQty} → ${newQty}` },
+                            ],
+                        };
                         const executed = await ApprovalManager.wrapAction(
                             qtyInput,
                             String(prevQty),
@@ -3672,7 +4012,8 @@
                             'pos_cart_line',
                             lineId,
                             { qty: newQty },
-                            applyQtyUpdate
+                            applyQtyUpdate,
+                            { actionLabel: 'Kurangi Jumlah', actionContext, clientPendingMeta: { requestedQty: newQty } }
                         );
                         if (!executed) {
                             qtyInput.value = prevQty;
@@ -3704,6 +4045,16 @@
                 }
 
                 if (button.classList.contains('js-line-remove')) {
+                    const line = currentSnapshot && Array.isArray(currentSnapshot.lines)
+                        ? currentSnapshot.lines.find(l => Number(l.line_id) === lineId)
+                        : null;
+                    const actionContext = {
+                        title: 'Hapus Item Keranjang',
+                        details: [
+                            { label: 'Produk', value: (line && line.product_name) || `Baris #${lineId}` },
+                            { label: 'Jumlah', value: String(line && line.qty !== undefined ? line.qty : '-') },
+                        ],
+                    };
                     ApprovalManager.wrapAction(button, 'Hapus', 'LINE_REMOVE', 'pos_cart_line', lineId, {}, async (token) => {
                         const payload = token ? { approval_token: token } : undefined;
                         const response = await jsonRequest(getLineEndpoint(lineId), 'DELETE', payload);
@@ -3711,7 +4062,7 @@
                             renderCart(response.cart_snapshot || null);
                             setCartStatus('Baris keranjang dihapus.', 'text-success');
                         }
-                    });
+                    }, { actionLabel: 'Hapus Item', actionContext });
                     return;
                 }
 
@@ -3728,9 +4079,20 @@
                         return;
                     }
 
+                    const route = await ApprovalManager.chooseApprovalRoute('Kurangi Jumlah');
+                    if (!route) {
+                        return;
+                    }
+
+                    const line = currentSnapshot && Array.isArray(currentSnapshot.lines)
+                        ? currentSnapshot.lines.find(l => Number(l.line_id) === lineId)
+                        : null;
+
                     pendingReduceLineId = lineId;
                     pendingReduceCurrentQty = currentQty;
                     pendingReduceButton = button;  // Store the reduce button for approval tracking
+                    pendingReduceRoute = route;
+                    pendingReduceProductName = (line && line.product_name) || `Baris #${lineId}`;
 
                     // Reset modal
                     if (reduceQtyCurrent) reduceQtyCurrent.textContent = currentQty;
@@ -3740,11 +4102,17 @@
                         reduceQtyNewInput.value = Math.max(1, currentQty - 1);
                     }
                     if (reduceQtyReason) reduceQtyReason.value = '';
+                    if (reduceQtyReasonGroup) {
+                        reduceQtyReasonGroup.classList.toggle('d-none', route === 'otp');
+                    }
                     if (reduceQtyError) {
                         reduceQtyError.textContent = '';
                         reduceQtyError.style.display = 'none';
                     }
-                    if (reduceQtySubmit) reduceQtySubmit.disabled = false;
+                    if (reduceQtySubmit) {
+                        reduceQtySubmit.textContent = route === 'otp' ? 'Lanjut ke OTP' : 'Minta Persetujuan';
+                        reduceQtySubmit.disabled = false;
+                    }
 
                     // Open modal
                     if (reduceQuantityModal) {
@@ -3872,7 +4240,15 @@
                         const line = currentSnapshot.lines.find(l => Number(l.line_id) === lineId);
                         if (!line) return;
 
-                        overrideControl.openModal(line, lineId, button);
+                        let route = 'direct';
+                        if (!canOverridePrice) {
+                            route = await ApprovalManager.chooseApprovalRoute(overrideControl.label);
+                            if (!route) {
+                                return;
+                            }
+                        }
+
+                        overrideControl.openModal(line, lineId, button, route);
                     }
                     return;
                 }
@@ -3999,16 +4375,24 @@
 
             if (reduceQtySubmit) {
                 reduceQtySubmit.addEventListener('click', async function () {
-                    if (!Number.isFinite(pendingReduceLineId) || pendingReduceLineId <= 0) {
+                    const capturedLineId = pendingReduceLineId;
+                    const capturedCurrentQty = pendingReduceCurrentQty;
+                    const capturedButton = pendingReduceButton || reduceQtySubmit;
+                    const capturedRoute = pendingReduceRoute || 'queue';
+                    const capturedProductName = pendingReduceProductName || `Baris #${capturedLineId}`;
+
+                    if (!Number.isFinite(capturedLineId) || capturedLineId <= 0) {
                         setCartStatus('Baris keranjang tidak valid.', 'text-danger', true);
                         if (reduceQuantityModal) $(reduceQuantityModal).modal('hide');
                         return;
                     }
 
-                    const newQty = Number(reduceQtyNewInput ? reduceQtyNewInput.value : 0);
-                    const reason = reduceQtyReason ? reduceQtyReason.value.trim() || null : null;
+                    const capturedNewQty = Number(reduceQtyNewInput ? reduceQtyNewInput.value : 0);
+                    const capturedReason = capturedRoute === 'otp'
+                        ? null
+                        : (reduceQtyReason ? reduceQtyReason.value.trim() || null : null);
 
-                    if (!Number.isFinite(newQty) || newQty < 1 || newQty >= pendingReduceCurrentQty) {
+                    if (!Number.isFinite(capturedNewQty) || capturedNewQty < 1 || capturedNewQty >= capturedCurrentQty) {
                         if (reduceQtyError) {
                             reduceQtyError.textContent = 'Input jumlah tidak valid.';
                             reduceQtyError.style.display = 'block';
@@ -4019,61 +4403,67 @@
                     // Close modal before submitting
                     if (reduceQuantityModal) $(reduceQuantityModal).modal('hide');
 
-                    // Call ApprovalManager with reduction request
+                    // Immutable execution closure (no dependency on mutable modal globals)
                     const applyQtyUpdate = async (token) => {
-                        const payload = { qty: newQty };
+                        const payload = { qty: capturedNewQty };
                         if (token) payload.approval_token = token;
 
-                        const response = await jsonRequest(getLineEndpoint(pendingReduceLineId), 'PATCH', payload);
+                        const response = await jsonRequest(getLineEndpoint(capturedLineId), 'PATCH', payload);
                         if (!response) {
                             throw new Error('Gagal memperbarui qty.');
                         }
 
+                        ApprovalManager.clearLinePendingApproval(capturedLineId, 'QTY_REDUCE');
                         renderCart(response.cart_snapshot || null);
                         setCartStatus('Qty berhasil diperbarui.', 'text-success');
                     };
 
+                    const actionContext = {
+                        title: 'Kurangi Jumlah',
+                        details: [
+                            { label: 'Produk', value: capturedProductName },
+                            { label: 'Jumlah', value: `${capturedCurrentQty} → ${capturedNewQty}` },
+                        ],
+                    };
+
                     try {
-                        // Use the actual reduce button so approval state is stored on it
-                        const buttonForApproval = pendingReduceButton || reduceQtySubmit;
                         const originalButtonText = '↓ Kurangi';
-                        const lineIdForStorage = pendingReduceLineId;
-                        const requestedQtyForStorage = newQty;
-
-                        await ApprovalManager.wrapAction(
-                            buttonForApproval,
-                            originalButtonText,
-                            'QTY_REDUCE',
-                            'pos_cart_line',
-                            pendingReduceLineId,
-                            { qty: newQty, reason: reason },
-                            applyQtyUpdate
-                        );
-
-                        // After ApprovalManager sets the pending state, capture it and re-render cart
-                        // to immediately show the "Periksa" button
-                        const pendingRequestId = buttonForApproval.getAttribute('data-approval-pending');
-                        if (pendingRequestId) {
-                            // Store in client-side pending approvals scoped to QTY_REDUCE action key only
-                            if (!clientPendingApprovals[lineIdForStorage]) {
-                                clientPendingApprovals[lineIdForStorage] = {};
-                            }
-                            clientPendingApprovals[lineIdForStorage].QTY_REDUCE = {
-                                requestId: pendingRequestId,
-                                requestedQty: requestedQtyForStorage,
-                                status: 'PENDING'
-                            };
-                            // Task 2.1: Fetch fresh cart snapshot from server (includes pending_approvals)
-                            // before re-rendering to ensure the button renders with correct state
-                            try {
-                                const freshResponse = await jsonRequest(cartShowEndpoint, 'GET');
-                                // Task 2.1: Ensure we pass cart_snapshot, not the wrapper response
-                                renderCart(freshResponse && freshResponse.cart_snapshot ? freshResponse.cart_snapshot : null);
-                            } catch (error) {
-                                // Task 2.2: On refresh failure, still re-render with current snapshot
-                                console.error('Failed to fetch fresh cart snapshot:', error);
-                                // Fallback: re-render with current snapshot and client-side tracking
-                                renderCart(currentSnapshot);
+                        if (capturedRoute === 'otp') {
+                            await ApprovalManager.startScopedOtpRequest(
+                                capturedButton,
+                                originalButtonText,
+                                'QTY_REDUCE',
+                                'pos_cart_line',
+                                capturedLineId,
+                                { qty: capturedNewQty },
+                                applyQtyUpdate,
+                                {
+                                    actionLabel: 'Kurangi Jumlah',
+                                    actionContext,
+                                    clientPendingMeta: { requestedQty: capturedNewQty },
+                                }
+                            );
+                        } else {
+                            const pendingRequestId = await ApprovalManager.startScopedQueueRequest(
+                                capturedButton,
+                                originalButtonText,
+                                'QTY_REDUCE',
+                                'pos_cart_line',
+                                capturedLineId,
+                                { qty: capturedNewQty, reason: capturedReason },
+                                capturedReason,
+                                {
+                                    clientPendingMeta: { requestedQty: capturedNewQty },
+                                }
+                            );
+                            if (pendingRequestId) {
+                                try {
+                                    const freshResponse = await jsonRequest(cartShowEndpoint, 'GET');
+                                    renderCart(freshResponse && freshResponse.cart_snapshot ? freshResponse.cart_snapshot : null);
+                                } catch (error) {
+                                    console.error('Failed to fetch fresh cart snapshot:', error);
+                                    renderCart(currentSnapshot);
+                                }
                             }
                         }
                     } catch (error) {
@@ -4082,6 +4472,8 @@
                         pendingReduceLineId = null;
                         pendingReduceCurrentQty = null;
                         pendingReduceButton = null;
+                        pendingReduceRoute = 'queue';
+                        pendingReduceProductName = '';
                     }
                 });
             }
@@ -4093,31 +4485,36 @@
 
                 control.els.submit.addEventListener('click', async function () {
                     const state = overrideEditState[control.actionType];
+                    const capturedLineId = state.lineId;
+                    const capturedCurrentValue = state.currentValue;
+                    const capturedButton = state.button || control.els.submit;
+                    const capturedRoute = state.route || (canOverridePrice ? 'direct' : 'queue');
+                    const capturedProductName = state.productName || `Baris #${capturedLineId}`;
 
-                    if (!Number.isFinite(state.lineId) || state.lineId <= 0) {
+                    if (!Number.isFinite(capturedLineId) || capturedLineId <= 0) {
                         setCartStatus('Baris keranjang tidak valid.', 'text-danger', true);
                         if (control.els.modal) $(control.els.modal).modal('hide');
                         return;
                     }
 
-                    const nextValue = Number(control.els.input ? control.els.input.value : 0);
-                    const reason = control.els.reason ? (control.els.reason.value.trim() || null) : null;
+                    const capturedNextValue = Number(control.els.input ? control.els.input.value : 0);
+                    const capturedReason = capturedRoute === 'otp'
+                        ? null
+                        : (control.els.reason ? (control.els.reason.value.trim() || null) : null);
 
-                    if (isNaN(nextValue) || nextValue < 0 || nextValue === state.currentValue) {
+                    if (isNaN(capturedNextValue) || capturedNextValue < 0 || capturedNextValue === capturedCurrentValue) {
                         return;
                     }
 
                     if (control.els.modal) $(control.els.modal).modal('hide');
 
-                    const lineIdForStorage = state.lineId;
-                    const buttonForApproval = state.button || control.els.submit;
-
                     const applyOverride = async (token) => {
-                        const payload = { [control.valueField]: nextValue, reason: reason };
+                        const payload = { [control.valueField]: capturedNextValue };
+                        if (capturedReason) payload.reason = capturedReason;
                         if (token) payload.approval_token = token;
 
                         const response = await jsonRequest(
-                            getLineEndpoint(lineIdForStorage) + control.endpointSuffix,
+                            getLineEndpoint(capturedLineId) + control.endpointSuffix,
                             'POST',
                             payload
                         );
@@ -4125,36 +4522,79 @@
                             throw new Error(control.failureMessage);
                         }
 
+                        ApprovalManager.clearLinePendingApproval(capturedLineId, control.actionType);
                         renderCart(response.cart_snapshot || null);
                         setCartStatus(control.successMessage, 'text-success');
                     };
 
-                    try {
-                        await ApprovalManager.wrapAction(
-                            buttonForApproval,
-                            '\u21A9',
-                            control.actionType,
-                            'pos_cart_line',
-                            lineIdForStorage,
-                            // Only the requested value and reason are sent; the
-                            // server derives source values and the fingerprint.
-                            { [control.requestedField]: nextValue, reason: reason },
-                            applyOverride
-                        );
+                    const actionContext = {
+                        title: `Ubah ${control.label}`,
+                        details: [
+                            { label: 'Produk', value: capturedProductName },
+                            { label: control.label, value: `${formatPrice(capturedCurrentValue)} → ${formatPrice(capturedNextValue)}` },
+                        ],
+                    };
 
-                        const pendingRequestId = buttonForApproval.getAttribute('data-approval-pending');
-                        if (pendingRequestId) {
-                            if (!clientPendingApprovals[lineIdForStorage]) {
-                                clientPendingApprovals[lineIdForStorage] = {};
+                    try {
+                        if (capturedRoute === 'otp') {
+                            await ApprovalManager.startScopedOtpRequest(
+                                capturedButton,
+                                '\u21A9',
+                                control.actionType,
+                                'pos_cart_line',
+                                capturedLineId,
+                                { [control.requestedField]: capturedNextValue },
+                                applyOverride,
+                                {
+                                    actionLabel: control.label,
+                                    actionContext,
+                                    clientPendingMeta: { requestedValue: capturedNextValue },
+                                }
+                            );
+                        } else if (capturedRoute === 'queue') {
+                            const pendingRequestId = await ApprovalManager.startScopedQueueRequest(
+                                capturedButton,
+                                '\u21A9',
+                                control.actionType,
+                                'pos_cart_line',
+                                capturedLineId,
+                                { [control.requestedField]: capturedNextValue, reason: capturedReason },
+                                capturedReason,
+                                {
+                                    clientPendingMeta: { requestedValue: capturedNextValue },
+                                }
+                            );
+                            if (pendingRequestId) {
+                                await refreshCart();
                             }
-                            // Keyed by action type: a pending unit-price request
-                            // must never light up the row-total control.
-                            clientPendingApprovals[lineIdForStorage][control.actionType] = {
-                                requestId: pendingRequestId,
-                                requestedValue: nextValue,
-                                status: 'PENDING'
-                            };
-                            await refreshCart();
+                        } else {
+                            await ApprovalManager.wrapAction(
+                                capturedButton,
+                                '\u21A9',
+                                control.actionType,
+                                'pos_cart_line',
+                                capturedLineId,
+                                { [control.requestedField]: capturedNextValue, reason: capturedReason },
+                                applyOverride,
+                                {
+                                    actionLabel: control.label,
+                                    actionContext,
+                                    clientPendingMeta: { requestedValue: capturedNextValue },
+                                }
+                            );
+
+                            const pendingRequestId = capturedButton.getAttribute('data-approval-pending');
+                            if (pendingRequestId) {
+                                if (!clientPendingApprovals[capturedLineId]) {
+                                    clientPendingApprovals[capturedLineId] = {};
+                                }
+                                clientPendingApprovals[capturedLineId][control.actionType] = {
+                                    requestId: pendingRequestId,
+                                    requestedValue: capturedNextValue,
+                                    status: 'PENDING'
+                                };
+                                await refreshCart();
+                            }
                         }
                     } catch (error) {
                         setCartStatus(error.message || control.failureMessage, 'text-danger', true);

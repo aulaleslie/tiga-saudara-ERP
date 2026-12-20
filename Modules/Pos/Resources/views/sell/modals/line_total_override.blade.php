@@ -38,7 +38,7 @@
                     <small class="form-text text-muted">Total akhir baris setelah diskon baris, sebelum diskon nota.</small>
                 </div>
 
-                <div class="form-group mb-0">
+                <div class="form-group mb-0" id="pos-line-total-override-reason-group">
                     <label for="pos-line-total-override-reason" class="small font-weight-bold">Alasan (Opsional):</label>
                     <textarea id="pos-line-total-override-reason" class="form-control" rows="3" placeholder="Tulis alasan perubahan total baris..."></textarea>
                 </div>

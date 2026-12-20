@@ -463,4 +463,76 @@ class PosActionOtpApprovalTest extends TestCase
 
         Carbon::setTestNow();
     }
+
+    public function test_reasonless_cart_request_otp_approval_stays_approval_only_and_executes_exact_mutation_once(): void
+    {
+        Carbon::setTestNow(Carbon::create(2026, 12, 2, 13, 0, 0));
+
+        $this->actingAs($this->cashier);
+        session(['setting_id' => $this->setting->id]);
+
+        // 1. Reasonless pending request (as created by fast cart OTP flow)
+        $request = PosActionApprovalRequest::create([
+            'setting_id' => $this->setting->id,
+            'pos_session_id' => $this->session->id,
+            'action_type' => PosActionApprovalRequest::ACTION_QTY_REDUCE,
+            'target_type' => 'pos_cart_line',
+            'target_id' => 99,
+            'requested_by' => $this->cashier->id,
+            'request_payload' => ['qty' => 2],
+            'reason' => null,
+            'status' => PosActionApprovalRequest::STATUS_PENDING,
+            'expires_at' => now()->addMinutes(10),
+        ]);
+
+        $this->assertNull($request->reason);
+
+        // 2. OTP approval endpoint approves and issues token WITHOUT mutating or fabricating a reason
+        $otpCode = $this->google2fa->oathTotp($this->supervisorSecret, (int) floor(now()->timestamp / 30));
+        $approveResp = $this->postJson(route('pos.sell.approval-requests.approve-otp', ['id' => $request->id]), [
+            'supervisor_id' => $this->supervisor->id,
+            'otp_code' => $otpCode,
+        ]);
+        $approveResp->assertOk()
+            ->assertJsonPath('status', PosActionApprovalRequest::STATUS_APPROVED)
+            ->assertJsonPath('authorization_method', PosActionApprovalRequest::METHOD_OTP);
+
+        $token = (string) $approveResp->json('approval_token');
+        $this->assertNotEmpty($token);
+
+        $freshRequest = $request->fresh();
+        $this->assertNull($freshRequest->reason);
+        $this->assertSame(['qty' => 2], $freshRequest->request_payload);
+
+        // 3. Token validates for exact target/action and rejects mismatched target
+        $tokenService = app(PosApprovalTokenService::class);
+        try {
+            $tokenService->validateToken($token, $this->cashier->id, [
+                'action_type' => PosActionApprovalRequest::ACTION_QTY_REDUCE,
+                'target_id' => 100,
+            ]);
+            $this->fail('Expected mismatched target_id to be rejected');
+        } catch (DomainException $e) {
+            $this->assertSame('TOKEN_INVALID_OR_EXPIRED', $e->getMessage());
+        }
+
+        // 4. Consuming the token once succeeds and replay is rejected
+        $validated = $tokenService->consumeToken($token, $this->cashier->id, [
+            'action_type' => PosActionApprovalRequest::ACTION_QTY_REDUCE,
+            'target_id' => 99,
+        ]);
+        $this->assertSame($request->id, $validated->id);
+
+        try {
+            $tokenService->consumeToken($token, $this->cashier->id, [
+                'action_type' => PosActionApprovalRequest::ACTION_QTY_REDUCE,
+                'target_id' => 99,
+            ]);
+            $this->fail('Expected replayed token to be rejected');
+        } catch (DomainException $e) {
+            $this->assertSame('TOKEN_ALREADY_USED', $e->getMessage());
+        }
+
+        Carbon::setTestNow();
+    }
 }

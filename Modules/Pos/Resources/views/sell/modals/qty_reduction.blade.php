@@ -19,7 +19,7 @@
                         <small id="pos-reduce-qty-error" class="form-text text-danger" style="display: none;"></small>
                     </div>
 
-                    <div class="form-group mb-0">
+                    <div class="form-group mb-0" id="pos-reduce-qty-reason-group">
                         <label for="pos-reduce-qty-reason" class="small font-weight-bold">Alasan (Opsional):</label>
                         <textarea id="pos-reduce-qty-reason" class="form-control" rows="3" placeholder="Tulis alasan pengurangan..."></textarea>
                     </div>

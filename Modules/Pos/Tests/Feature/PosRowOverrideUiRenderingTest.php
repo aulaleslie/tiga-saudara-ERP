@@ -191,7 +191,7 @@ class PosRowOverrideUiRenderingTest extends TestCase
 
         // Per-action lookup, so one control cannot read the other's approval.
         $this->assertStringContainsString('latestApprovalFor', $view);
-        $this->assertStringContainsString('clientPendingApprovals[lineIdForStorage][control.actionType]', $view);
+        $this->assertStringContainsString('clientPendingApprovals[capturedLineId][control.actionType]', $view);
     }
 
     public function test_each_control_reads_its_own_approved_value(): void
@@ -409,5 +409,30 @@ class PosRowOverrideUiRenderingTest extends TestCase
         $this->assertStringContainsString("'PRICE_OVERRIDE'", $queue);
         $this->assertStringContainsString("'TOTAL_PRICE_OVERRIDE'", $queue);
         $this->assertStringContainsString('dipensiunkan', $queue);
+    }
+
+    public function test_scoped_otp_modals_hide_reason_group_while_queue_retains_optional_reason(): void
+    {
+        $view = $this->sellView();
+        $unitModal = $this->unitPriceModal();
+        $rowTotalModal = $this->rowTotalModal();
+        $qtyModal = file_get_contents(
+            base_path('Modules/Pos/Resources/views/sell/modals/qty_reduction.blade.php')
+        );
+        $otpModal = file_get_contents(
+            base_path('Modules/Pos/Resources/views/sell/modals/action_otp_approval.blade.php')
+        );
+
+        $this->assertStringContainsString('id="pos-line-unit-price-override-reason-group"', $unitModal);
+        $this->assertStringContainsString('id="pos-line-total-override-reason-group"', $rowTotalModal);
+        $this->assertStringContainsString('id="pos-reduce-qty-reason-group"', $qtyModal);
+
+        $this->assertStringContainsString("confirmButtonText: 'Dengan OTP'", $view);
+        $this->assertStringContainsString("denyButtonText: 'Tanpa OTP'", $view);
+        $this->assertStringContainsString("control.els.reasonGroup.classList.toggle('d-none', route === 'otp')", $view);
+        $this->assertStringContainsString("reduceQtyReasonGroup.classList.toggle('d-none', route === 'otp')", $view);
+
+        $this->assertStringContainsString('Verifikasi & Jalankan', $otpModal);
+        $this->assertStringContainsString('posActionOtpActionContext', $otpModal);
     }
 }
