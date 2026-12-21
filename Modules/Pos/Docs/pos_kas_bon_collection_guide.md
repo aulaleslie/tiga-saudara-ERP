@@ -58,14 +58,19 @@ Fitur pembayaran Kas Bon dilindungi oleh izin khusus agar otorisasi di konter ka
      - **Nomor Referensi (Transfer / Non-Tunai):** Input teks terpisah khusus nomor referensi transaksi bank/EDC, wajib diisi jika aturan metode pembayaran mengharuskannya.
      - Keterangan dan Nomor Referensi disimpan secara independen tanpa saling menimpa.
      - **Unggah Bukti:** Tersedia tombol unggah bukti transfer/foto untuk metode non-tunai.
-   - **Tanpa Uang Diterima & Kembalian (Zero Change):**
-     - Alur pelunasan Kas Bon tidak menggunakan input Uang Tunai Diterima maupun Kembalian Tunai.
-     - Nominal **Jumlah** tunai yang diisi langsung diperlakukan sebagai uang kas yang diterima dan diaplikasikan ke pelunasan hutang (kembalian Rp0).
+   - **Jumlah Tunai = Uang Diterima, Kembalian Otomatis:**
+     - Nominal **Jumlah** pada baris tunai adalah uang tunai yang diterima dari pelanggan (tender) dan boleh melebihi sisa hutang.
+     - Sistem menghitung: tunai diterapkan = min(tunai diterima, sisa hutang − total non-tunai); Kembalian Tunai = tunai diterima − tunai diterapkan.
+     - **Total Pembayaran** selalu menampilkan nominal yang diterapkan ke hutang (tidak pernah melebihi sisa hutang), disertai **Uang Tunai Diterima**, **Kembalian Tunai**, dan **Sisa Hutang Setelah Pembayaran**.
+     - Contoh: hutang Rp150.000, Jumlah tunai Rp200.000 → Total Pembayaran Rp150.000, Kembalian Rp50.000, sisa hutang Rp0.
+     - Contoh campuran: hutang Rp150.000, Transfer Rp100.000 + Tunai Rp100.000 → transfer diterapkan Rp100.000, tunai diterapkan Rp50.000, Kembalian Rp50.000.
+     - Pembayaran sebagian (Jumlah di bawah sisa hutang) tetap diterima dengan kembalian Rp0.
+     - **Batas Non-Tunai:** total nominal non-tunai tidak boleh melebihi sisa hutang dan tidak pernah menjadi kembalian tunai; formulir menonaktifkan tombol proses dan server menolak permintaan tersebut.
 5. **Eksekusi Pembayaran:**
-   - Tombol **"Proses Pembayaran Kas Bon"** aktif ketika total pembayaran valid (lebih dari 0 dan tidak melebihi sisa hutang) serta referensi wajib telah terisi.
+   - Tombol **"Proses Pembayaran Kas Bon"** aktif ketika total pembayaran yang diterapkan lebih dari 0, total non-tunai tidak melebihi sisa hutang, serta referensi wajib telah terisi (tunai berlebih diperbolehkan).
    - Klik tombol **"Proses Pembayaran Kas Bon"** untuk memproses alokasi pembayaran secara atomik dalam satu transaksi database.
 6. **Struk & Penyelesaian:**
-   - Layar menampilkan konfirmasi berhasil dengan Nomor Referensi Koleksi, Jumlah Dibayar, dan Sisa Hutang.
+   - Layar menampilkan konfirmasi berhasil dengan Nomor Referensi Koleksi, Total Pembayaran (diterapkan), Uang Diterima dan Kembalian (bila ada), serta Sisa Hutang.
    - Klik **"Cetak Struk"** untuk mencetak struk thermal 72mm.
    - Klik **"Selesai & Tutup"** untuk menutup modal.
 
@@ -75,7 +80,7 @@ Fitur pembayaran Kas Bon dilindungi oleh izin khusus agar otorisasi di konter ka
 
 - **Snapshot Data Imutabel:**
   - Setiap pembayaran Kas Bon menyimpan data struk beku (`receipt_snapshot`) pada tabel `pos_kas_bon_collections`.
-  - Informasi pada struk mencakup: No. Koleksi, Ref. Transaksi POS Asli, No. Struk Asli, Nama Pelanggan, Kasir Penerima, Sesi/Terminal, Tanggal & Jam, Rincian Metode & Nominal, Tender, Kembalian (Rp0), dan Sisa Hutang setelah pembayaran tersebut.
+  - Informasi pada struk mencakup: No. Koleksi, Ref. Transaksi POS Asli, No. Struk Asli, Nama Pelanggan, Kasir Penerima, Sesi/Terminal, Tanggal & Jam, Rincian Metode & Nominal diterapkan, Total Diterima (Tender), Kembalian, dan Sisa Hutang setelah pembayaran tersebut.
 - **Stabilitas Data Terhadap Perubahan di Masa Depan:**
   - Jika di kemudian hari sisa hutang transaksi tersebut dilunasi oleh pembayaran lain, atau harga barang diubah di modul Sales, pencetakan ulang struk koleksi lama **tetap menampilkan fakta historis yang sama** (tidak berubah mengikuti pelunasan berikutnya).
 - **Audit Cetak Struk:**
@@ -87,12 +92,12 @@ Fitur pembayaran Kas Bon dilindungi oleh izin khusus agar otorisasi di konter ka
 ## 5. Akuntansi Kas Sesi & Rekonsiliasi (Session Cash & Reconciliation)
 
 - **Pencatatan Uang Laci Fisik:**
-  - Pembayaran tunai menghasilkan event kas masuk: `PosSessionCashEvent::EVENT_KAS_BON_COLLECTION_IN` (Direction: `IN`) sebesar nominal kas tunai yang diaplikasikan.
-  - Alur pelunasan tidak menghasilkan event kembalian kas keluar (`EVENT_CHANGE_OUT`).
-  - Netto kas masuk bertambah sebesar nominal pembayaran tunai yang dimasukkan.
+  - Pembayaran tunai menghasilkan satu event kas masuk bruto: `PosSessionCashEvent::EVENT_KAS_BON_COLLECTION_IN` (Direction: `IN`) sebesar seluruh uang tunai yang diterima.
+  - Jika ada kembalian, dicatat tepat satu event kas keluar `EVENT_CHANGE_OUT` (Direction: `OUT`) sebesar kembalian.
+  - Netto kas laci bertambah sebesar tunai yang diterapkan ke hutang (bruto − kembalian); contoh Rp200.000 masuk − Rp50.000 kembalian = Rp150.000.
   - Pembayaran non-tunai (Transfer/EDC) dicatat pada rincian metode koleksi tetapi **tidak** menambah saldo fisik laci kasir.
 - **Dampak pada Fitur Kasir Terkait:**
-  - **Ekspektasi Kas Laci:** Bertambah secara otomatis dan real-time sesuai nominal tunai yang diterima.
+  - **Ekspektasi Kas Laci:** Bertambah secara otomatis dan real-time sesuai netto tunai (uang diterima dikurangi kembalian).
   - **Safe Drop (Pengambilan Kas):** Mengonsumsi saldo ekspektasi kas inklusif koleksi Kas Bon.
   - **Peringatan Threshold Laci:** Terpicu jika kas masuk dari pelunasan Kas Bon menyebabkan saldo laci melampaui batas ambang kas.
   - **Penutupan & Rekonsiliasi Sesi:** Ringkasan sesi (`PosSessionSummaryService`) dan audit rekonsiliasi supervisor (`PosReconciliationService`) menampilkan total penerimaan Kas Bon secara terpisah dari total penjualan baru (*Sales Total*), sehingga tidak menimbulkan selisih fiktif pada rekonsiliasi checkout penjualan.

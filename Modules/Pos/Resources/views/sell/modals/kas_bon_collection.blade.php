@@ -199,6 +199,14 @@
                                     <span>Total Pembayaran:</span>
                                     <strong id="pos-kb-calc-total-payment" class="text-primary font-weight-bold">Rp0</strong>
                                 </div>
+                                <div class="d-flex justify-content-between mb-1">
+                                    <span>Uang Tunai Diterima:</span>
+                                    <strong id="pos-kb-calc-cash-tender" class="font-weight-bold">Rp0</strong>
+                                </div>
+                                <div class="d-flex justify-content-between mb-1">
+                                    <span>Kembalian Tunai:</span>
+                                    <strong id="pos-kb-calc-change" class="text-success font-weight-bold">Rp0</strong>
+                                </div>
                                 <div class="d-flex justify-content-between">
                                     <span>Sisa Hutang Setelah Pembayaran:</span>
                                     <strong id="pos-kb-calc-remaining-debt" class="font-weight-bold">Rp0</strong>
@@ -234,8 +242,12 @@
                                 <strong id="pos-kb-res-ref">-</strong>
                             </div>
                             <div class="d-flex justify-content-between mb-2">
-                                <span class="text-muted">Jumlah Dibayar:</span>
+                                <span class="text-muted">Total Pembayaran (Diterapkan):</span>
                                 <strong class="text-primary" id="pos-kb-res-amount">Rp0</strong>
+                            </div>
+                            <div class="d-flex justify-content-between mb-2 d-none" id="pos-kb-res-tender-row">
+                                <span class="text-muted">Uang Diterima:</span>
+                                <strong id="pos-kb-res-tender">Rp0</strong>
                             </div>
                             <div class="d-flex justify-content-between mb-2" id="pos-kb-res-change-row">
                                 <span class="text-muted">Kembalian:</span>

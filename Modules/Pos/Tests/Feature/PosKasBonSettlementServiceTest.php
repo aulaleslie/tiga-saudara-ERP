@@ -1249,4 +1249,256 @@ class PosKasBonSettlementServiceTest extends TestCase
         $this->assertEquals($first->id, $second->id);
         $this->assertEquals($first->reference, $second->reference);
     }
+
+    protected function collectWith(PosTransaction $trx, float $amountToPay, array $methods, string $key, ?string $fingerprint = null)
+    {
+        $fingerprint ??= $this->reviewService->review($trx)['fingerprint'];
+
+        return $this->settlementService->collect(
+            posTransactionId: $trx->id,
+            receivingSessionId: $this->session->id,
+            actorUserId: $this->cashier->id,
+            fingerprint: $fingerprint,
+            amountToPay: $amountToPay,
+            methods: $methods,
+            idempotencyKey: $key
+        );
+    }
+
+    protected function cashEventAmount(string $type): float
+    {
+        return (float) PosSessionCashEvent::where('pos_session_id', $this->session->id)
+            ->where('event_type', $type)
+            ->sum('amount');
+    }
+
+    public function test_cash_above_debt_applies_debt_and_returns_change(): void
+    {
+        $fixture = $this->createKasBonFixture('TRX-CHG-01', 'RCP-CHG01', 150000, 0);
+
+        $collection = $this->collectWith($fixture['transaction'], 150000, [
+            ['payment_method_id' => $this->cashMethod->id, 'amount' => 150000, 'tender_amount' => 200000],
+        ], 'idemp-chg-01');
+
+        $this->assertEquals(150000.0, $collection->amount_collected);
+        $this->assertEquals(200000.0, $collection->tender_total);
+        $this->assertEquals(50000.0, $collection->change_total);
+        $this->assertEquals(0.0, $collection->remaining_debt);
+        $this->assertEquals(200000.0, (float) $collection->cash_tender_amount);
+
+        $method = $collection->methods->first();
+        $this->assertEquals(150000.0, (float) $method->amount);
+        $this->assertEquals(200000.0, (float) $method->tender_amount);
+        $this->assertEquals(50000.0, (float) $method->change_amount);
+
+        $this->assertEquals(150000.0, (float) SalePayment::where('sale_id', $fixture['sale']->id)->sum('amount'));
+        $this->assertEquals(0.0, (float) $fixture['sale']->fresh()->due_amount);
+
+        $this->assertEquals(200000.0, $this->cashEventAmount(PosSessionCashEvent::EVENT_KAS_BON_COLLECTION_IN));
+        $this->assertEquals(50000.0, $this->cashEventAmount(PosSessionCashEvent::EVENT_CHANGE_OUT));
+        $this->assertEquals(1, PosSessionCashEvent::where('pos_session_id', $this->session->id)
+            ->where('event_type', PosSessionCashEvent::EVENT_CHANGE_OUT)->count());
+
+        $this->session->refresh();
+        $this->assertEquals(350000.0, (float) $this->session->expected_cash_total);
+    }
+
+    public function test_mixed_transfer_and_excess_cash_returns_change(): void
+    {
+        $fixture = $this->createKasBonFixture('TRX-CHG-02', 'RCP-CHG02', 150000, 0);
+
+        $collection = $this->collectWith($fixture['transaction'], 150000, [
+            ['payment_method_id' => $this->transferMethod->id, 'amount' => 100000, 'reference' => 'TRF-1'],
+            ['payment_method_id' => $this->cashMethod->id, 'amount' => 50000, 'tender_amount' => 100000],
+        ], 'idemp-chg-02');
+
+        $this->assertEquals(150000.0, $collection->amount_collected);
+        $this->assertEquals(200000.0, $collection->tender_total);
+        $this->assertEquals(50000.0, $collection->change_total);
+        $this->assertEquals(0.0, $collection->remaining_debt);
+
+        $cash = $collection->methods->firstWhere('payment_method_id', $this->cashMethod->id);
+        $this->assertEquals(50000.0, (float) $cash->amount);
+        $this->assertEquals(100000.0, (float) $cash->tender_amount);
+        $this->assertEquals(50000.0, (float) $cash->change_amount);
+
+        $this->session->refresh();
+        $this->assertEquals(250000.0, (float) $this->session->expected_cash_total);
+    }
+
+    public function test_fully_returned_cash_creates_no_sale_payment_for_cash_row(): void
+    {
+        $fixture = $this->createKasBonFixture('TRX-CHG-03', 'RCP-CHG03', 150000, 0);
+
+        $collection = $this->collectWith($fixture['transaction'], 150000, [
+            ['payment_method_id' => $this->transferMethod->id, 'amount' => 150000],
+            ['payment_method_id' => $this->cashMethod->id, 'amount' => 0, 'tender_amount' => 20000],
+        ], 'idemp-chg-03');
+
+        $this->assertEquals(150000.0, $collection->amount_collected);
+        $this->assertEquals(20000.0, $collection->change_total);
+        $cash = $collection->methods->firstWhere('payment_method_id', $this->cashMethod->id);
+        $this->assertEquals(0.0, (float) $cash->amount);
+        $this->assertEquals(20000.0, (float) $cash->change_amount);
+
+        $this->assertEquals(0, SalePayment::where('sale_id', $fixture['sale']->id)->where('payment_method_id', $this->cashMethod->id)->count());
+        $this->assertEquals(0, $collection->allocations->where('pos_kas_bon_collection_method_id', $cash->id)->count());
+
+        $this->session->refresh();
+        $this->assertEquals(200000.0, (float) $this->session->expected_cash_total);
+    }
+
+    public function test_multiple_cash_rows_allocate_applied_cash_in_submitted_order(): void
+    {
+        $fixture = $this->createKasBonFixture('TRX-CHG-04', 'RCP-CHG04', 150000, 0);
+
+        $collection = $this->collectWith($fixture['transaction'], 150000, [
+            ['payment_method_id' => $this->cashMethod->id, 'amount' => 100000, 'tender_amount' => 100000],
+            ['payment_method_id' => $this->cashMethod->id, 'amount' => 50000, 'tender_amount' => 80000],
+        ], 'idemp-chg-04');
+
+        $rows = $collection->methods->sortBy('sequence_order')->values();
+        $this->assertEquals(0.0, (float) $rows[0]->change_amount);
+        $this->assertEquals(30000.0, (float) $rows[1]->change_amount);
+        $this->assertEquals(30000.0, $collection->change_total);
+
+        // Forged ordering (change on the first row) is rejected
+        $fixture2 = $this->createKasBonFixture('TRX-CHG-04B', 'RCP-CHG04B', 150000, 0);
+        $this->expectException(ValidationException::class);
+        $this->collectWith($fixture2['transaction'], 150000, [
+            ['payment_method_id' => $this->cashMethod->id, 'amount' => 70000, 'tender_amount' => 100000],
+            ['payment_method_id' => $this->cashMethod->id, 'amount' => 80000, 'tender_amount' => 80000],
+        ], 'idemp-chg-04b');
+    }
+
+    public function test_partial_and_exact_cash_remain_zero_change(): void
+    {
+        $fixture = $this->createKasBonFixture('TRX-CHG-05', 'RCP-CHG05', 150000, 0);
+        $partial = $this->collectWith($fixture['transaction'], 50000, [
+            ['payment_method_id' => $this->cashMethod->id, 'amount' => 50000, 'tender_amount' => 50000],
+        ], 'idemp-chg-05a');
+        $this->assertEquals(0.0, $partial->change_total);
+        $this->assertEquals(100000.0, $partial->remaining_debt);
+
+        $exact = $this->collectWith($fixture['transaction'], 100000, [
+            ['payment_method_id' => $this->cashMethod->id, 'amount' => 100000],
+        ], 'idemp-chg-05b');
+        $this->assertEquals(0.0, $exact->change_total);
+        $this->assertEquals(0.0, $exact->remaining_debt);
+        $this->assertEquals(0, PosSessionCashEvent::where('event_type', PosSessionCashEvent::EVENT_CHANGE_OUT)->count());
+    }
+
+    public function test_non_cash_overpayment_and_forged_totals_are_rejected_without_side_effects(): void
+    {
+        $fixture = $this->createKasBonFixture('TRX-CHG-06', 'RCP-CHG06', 150000, 0);
+        $trx = $fixture['transaction'];
+
+        $cases = [
+            'non-cash over' => [160000, [['payment_method_id' => $this->transferMethod->id, 'amount' => 160000]]],
+            'non-cash over with cash' => [160000, [
+                ['payment_method_id' => $this->transferMethod->id, 'amount' => 160000],
+                ['payment_method_id' => $this->cashMethod->id, 'amount' => 0, 'tender_amount' => 10000],
+            ]],
+            'non-cash tender mismatch' => [100000, [['payment_method_id' => $this->transferMethod->id, 'amount' => 100000, 'tender_amount' => 120000]]],
+            'cash applied below tender while debt open' => [100000, [['payment_method_id' => $this->cashMethod->id, 'amount' => 100000, 'tender_amount' => 120000]]],
+            'cash applied above tender' => [100000, [['payment_method_id' => $this->cashMethod->id, 'amount' => 100000, 'tender_amount' => 80000]]],
+            'total mismatch' => [140000, [['payment_method_id' => $this->cashMethod->id, 'amount' => 150000, 'tender_amount' => 200000]]],
+            'zero non-cash row' => [150000, [
+                ['payment_method_id' => $this->cashMethod->id, 'amount' => 150000],
+                ['payment_method_id' => $this->transferMethod->id, 'amount' => 0],
+            ]],
+        ];
+
+        foreach ($cases as $label => [$amount, $methods]) {
+            try {
+                $this->collectWith($trx, $amount, $methods, 'idemp-chg-06-' . md5($label));
+                $this->fail("Expected rejection: {$label}");
+            } catch (ValidationException $e) {
+                $this->assertNotEmpty($e->errors(), $label);
+            }
+        }
+
+        $this->assertEquals(0, PosKasBonCollection::count());
+        $this->assertEquals(0, SalePayment::where('sale_id', $fixture['sale']->id)->count());
+        $this->assertEquals(0, PosSessionCashEvent::whereIn('event_type', [PosSessionCashEvent::EVENT_KAS_BON_COLLECTION_IN, PosSessionCashEvent::EVENT_CHANGE_OUT])->count());
+    }
+
+    public function test_change_retry_is_idempotent_and_changed_tender_is_rejected(): void
+    {
+        $fixture = $this->createKasBonFixture('TRX-CHG-07', 'RCP-CHG07', 150000, 0);
+        $trx = $fixture['transaction'];
+        $fingerprint = $this->reviewService->review($trx)['fingerprint'];
+        $methods = [['payment_method_id' => $this->cashMethod->id, 'amount' => 150000, 'tender_amount' => 200000]];
+
+        $first = $this->collectWith($trx, 150000, $methods, 'idemp-chg-07', $fingerprint);
+        $retry = $this->collectWith($trx, 150000, $methods, 'idemp-chg-07', $fingerprint);
+        $this->assertEquals($first->id, $retry->id);
+        $this->assertEquals(1, PosSessionCashEvent::where('event_type', PosSessionCashEvent::EVENT_CHANGE_OUT)->count());
+        $this->assertEquals(1, PosSessionCashEvent::where('event_type', PosSessionCashEvent::EVENT_KAS_BON_COLLECTION_IN)->count());
+
+        try {
+            $this->collectWith($trx, 150000, [
+                ['payment_method_id' => $this->cashMethod->id, 'amount' => 150000, 'tender_amount' => 250000],
+            ], 'idemp-chg-07', $fingerprint);
+            $this->fail('Expected changed tender rejection');
+        } catch (ValidationException $e) {
+            $this->assertTrue(isset($e->errors()['idempotency_key']));
+        }
+    }
+
+    public function test_excess_cash_with_stale_review_is_rejected(): void
+    {
+        $fixture = $this->createKasBonFixture('TRX-CHG-08', 'RCP-CHG08', 150000, 0);
+        $trx = $fixture['transaction'];
+        $stale = $this->reviewService->review($trx)['fingerprint'];
+        $fixture['sale']->update(['total_amount' => 120000, 'due_amount' => 120000]);
+        SaleDetails::where('sale_id', $fixture['sale']->id)->update(['price' => 120000, 'sub_total' => 120000]);
+
+        try {
+            $this->collectWith($trx, 150000, [
+                ['payment_method_id' => $this->cashMethod->id, 'amount' => 150000, 'tender_amount' => 200000],
+            ], 'idemp-chg-08', $stale);
+            $this->fail('Expected stale rejection');
+        } catch (ValidationException $e) {
+            $this->assertTrue(isset($e->errors()['fingerprint']));
+        }
+        $this->assertEquals(0, PosSessionCashEvent::whereIn('event_type', [PosSessionCashEvent::EVENT_KAS_BON_COLLECTION_IN, PosSessionCashEvent::EVENT_CHANGE_OUT])->count());
+    }
+
+    public function test_excess_cash_failure_rolls_back_change_outflow(): void
+    {
+        $fixture = $this->createKasBonFixture('TRX-CHG-09', 'RCP-CHG09', 150000, 0);
+        $trx = $fixture['transaction'];
+
+        Storage::fake('local');
+        $storedPath = 'pos/temp_payment_images/test_tok_chg09.pdf';
+        Storage::put($storedPath, '%PDF-1.4 test');
+        $tempImage = PosTemporaryPaymentImage::create([
+            'token' => 'tok_chg09',
+            'setting_id' => $this->setting1->id,
+            'pos_session_id' => $this->session->id,
+            'cashier_id' => $this->cashier->id,
+            'cart_token' => 'kas-bon-' . $trx->id,
+            'path' => $storedPath,
+            'original_name' => 'r.pdf',
+            'mime_type' => 'application/pdf',
+            'size' => 10,
+            'expires_at' => now()->addHour(),
+        ]);
+        $this->settlementService->getReplicator()->failBeforePaymentIndex = 0;
+
+        try {
+            $this->collectWith($trx, 150000, [
+                ['payment_method_id' => $this->cashMethod->id, 'amount' => 150000, 'tender_amount' => 200000, 'attachment' => $tempImage->token],
+            ], 'idemp-chg-09');
+            $this->fail('Expected injected failure');
+        } catch (\Exception $e) {
+            $this->assertStringContainsString('Injected replicator failure', $e->getMessage());
+        }
+
+        $this->assertEquals(0, PosKasBonCollection::count());
+        $this->assertEquals(0, PosSessionCashEvent::whereIn('event_type', [PosSessionCashEvent::EVENT_KAS_BON_COLLECTION_IN, PosSessionCashEvent::EVENT_CHANGE_OUT])->count());
+        $this->session->refresh();
+        $this->assertEquals(200000.0, (float) $this->session->expected_cash_total);
+    }
 }

@@ -12,7 +12,8 @@
  * 3. Transfer provides separate Nomor Referensi text input, required when requires_reference is true.
  *    Preserves evidence upload.
  * 4. Keterangan and transfer reference are saved separately without substitution.
- * 5. Uang Tunai Diterima and Kembalian Tunai removed; entered cash Jumlah is cash received and applied, zero change.
+ * 5. Entered cash Jumlah is cash received (tender); applied amount is capped at live due and excess is Kembalian Tunai.
+ *    Aggregate non-cash above live due blocks submission.
  * 6. State preservation of amounts, descriptions, references, and evidence across adding/removing methods.
  *
  * Run with: node tests/js/pos-kas-bon-collection-state.test.cjs
@@ -61,7 +62,7 @@ async function runTests() {
         'pos-kb-calc-total-payment', 'pos-kb-calc-remaining-debt', 'pos-kb-calc-cash-tender',
         'pos-kb-calc-change', 'pos-kb-submit-payment', 'pos-kb-input-note',
         'pos-kb-res-ref', 'pos-kb-res-amount', 'pos-kb-res-change-row',
-        'pos-kb-res-change', 'pos-kb-res-remaining', 'pos-kb-search-input',
+        'pos-kb-res-change', 'pos-kb-res-tender-row', 'pos-kb-res-tender', 'pos-kb-res-remaining', 'pos-kb-search-input',
         'pos-kb-search-clear', 'pos-kb-refresh-candidates', 'pos-kb-prev-page',
         'pos-kb-next-page', 'pos-kb-pagination-info', 'pos-kb-back-to-candidates',
         'pos-kb-reload-review', 'pos-kb-review-error-refresh', 'pos-kb-btn-print-receipt',
@@ -384,6 +385,77 @@ async function runTests() {
     // Success view populated by production showSuccessView
     check('7. Success view amount collected is Rp1.500.000', document.getElementById('pos-kb-res-amount').textContent, 'Rp1.500.000');
     check('7. Success view remaining debt is Rp5.000.000', document.getElementById('pos-kb-res-remaining').textContent, 'Rp5.000.000');
+
+
+    // -------------------------------------------------------------
+    // Step 9: Pure settlement arithmetic
+    // -------------------------------------------------------------
+    const calc = global.window.PosKasBonCollection.computeSettlement;
+    let r = calc([{ is_cash: true, amount: 200000 }], 150000);
+    check('9. Cash 200k vs 150k: applied 150k', r.appliedTotal, 150000);
+    check('9. Cash 200k vs 150k: change 50k', r.change, 50000);
+    check('9. Cash 200k vs 150k: remaining 0', r.remainingDebt, 0);
+    check('9. Cash 200k vs 150k: row applied 150k', r.rows[0].amount, 150000);
+    check('9. Cash 200k vs 150k: row tender 200k', r.rows[0].tender_amount, 200000);
+    r = calc([{ is_cash: false, amount: 100000 }, { is_cash: true, amount: 100000 }], 150000);
+    check('9. Mixed: applied 150k', r.appliedTotal, 150000);
+    check('9. Mixed: cash applied 50k', r.rows[1].amount, 50000);
+    check('9. Mixed: change 50k', r.change, 50000);
+    r = calc([{ is_cash: false, amount: 150000 }, { is_cash: true, amount: 20000 }], 150000);
+    check('9. Fully returned cash: row applied 0', r.rows[1].amount, 0);
+    check('9. Fully returned cash: change 20k', r.change, 20000);
+    r = calc([{ is_cash: true, amount: 50000 }], 150000);
+    check('9. Partial cash: change 0', r.change, 0);
+    check('9. Partial cash: remaining 100k', r.remainingDebt, 100000);
+    r = calc([{ is_cash: false, amount: 160000 }, { is_cash: true, amount: 10000 }], 150000);
+    check('9. Non-cash over due flagged', r.nonCashExceedsDue, true);
+    r = calc([{ is_cash: true, amount: 100000 }, { is_cash: true, amount: 80000 }], 150000);
+    check('9. Multi cash: first row change 0', r.rows[0].change_amount, 0);
+    check('9. Multi cash: second row change 30k', r.rows[1].change_amount, 30000);
+
+    // -------------------------------------------------------------
+    // Step 10: Excess cash through the real form (due Rp6.500.000)
+    // -------------------------------------------------------------
+    await global.window.PosKasBonCollection.loadReview(123);
+    methodSelect.value = '1';
+    addMethodBtn.click();
+    let cashInput = methodsBody.querySelectorAll('tr[data-client-id]')[0].querySelector('.js-method-amount');
+    F.setCanonicalValue(cashInput, '7000000');
+    cashInput.dispatchEvent({ type: 'financial-amount:change', target: cashInput });
+    check('10. Entered Jumlah retained as 7.000.000', cashInput.value, '7.000.000');
+    check('10. Total Pembayaran shows applied Rp6.500.000', document.getElementById('pos-kb-calc-total-payment').textContent, 'Rp6.500.000');
+    check('10. Uang Tunai Diterima Rp7.000.000', document.getElementById('pos-kb-calc-cash-tender').textContent, 'Rp7.000.000');
+    check('10. Kembalian Tunai Rp500.000', document.getElementById('pos-kb-calc-change').textContent, 'Rp500.000');
+    check('10. Sisa Hutang Rp0', document.getElementById('pos-kb-calc-remaining-debt').textContent, 'Rp0');
+    check('10. Submit enabled for excess cash', submitBtn.disabled, false);
+
+    // Add transfer row: cash amount and state preserved
+    methodSelect.value = '3';
+    addMethodBtn.click();
+    let rows10 = methodsBody.querySelectorAll('tr[data-client-id]');
+    check('10. [STATE PRESERVATION] Cash Jumlah preserved after add', rows10[0].querySelector('.js-method-amount').value, '7.000.000');
+    check('10. QRIS defaults to empty (cash covers due)', rows10[1].querySelector('.js-method-amount').value, '');
+    rows10[1].querySelector('.js-remove-method').click();
+    rows10 = methodsBody.querySelectorAll('tr[data-client-id]');
+    check('10. [STATE PRESERVATION] Cash Jumlah preserved after remove', rows10[0].querySelector('.js-method-amount').value, '7.000.000');
+
+    submitBtn.click();
+    await new Promise(resolve => setTimeout(resolve, 50));
+    check('10. [PAYLOAD] amount_to_pay is applied 6500000', lastSubmittedPayload.amount_to_pay, 6500000);
+    check('10. [PAYLOAD] cash amount is applied 6500000', lastSubmittedPayload.methods[0].amount, 6500000);
+    check('10. [PAYLOAD] cash tender_amount is 7000000', lastSubmittedPayload.methods[0].tender_amount, 7000000);
+
+    // -------------------------------------------------------------
+    // Step 11: Non-cash above due blocks submission
+    // -------------------------------------------------------------
+    await global.window.PosKasBonCollection.loadReview(123);
+    methodSelect.value = '3';
+    addMethodBtn.click();
+    const qrisInput = methodsBody.querySelectorAll('tr[data-client-id]')[0].querySelector('.js-method-amount');
+    F.setCanonicalValue(qrisInput, '7000000');
+    qrisInput.dispatchEvent({ type: 'financial-amount:change', target: qrisInput });
+    check('11. Non-cash excess disables submit', submitBtn.disabled, true);
+    check('11. Non-cash excess shows no change', document.getElementById('pos-kb-calc-change').textContent, 'Rp0');
 
     console.log(`\nOK: All ${passed} assertions passed against actual production code.`);
 }

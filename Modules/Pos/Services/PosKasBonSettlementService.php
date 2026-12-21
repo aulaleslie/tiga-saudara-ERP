@@ -199,11 +199,13 @@ class PosKasBonSettlementService
         foreach ($methods as $idx => $m) {
             $pmId = (int) ($m['payment_method_id'] ?? 0);
             $amount = round((float) ($m['amount'] ?? 0), 2);
+            $rawTender = $m['tender_amount'] ?? null;
+            $tender = ($rawTender === null || $rawTender === '') ? $amount : round((float) $rawTender, 2);
             $methodNote = !empty($m['note']) ? trim((string) $m['note']) : null;
             $reference = !empty($m['reference']) ? trim((string) $m['reference']) : null;
             $attachment = !empty($m['attachment']) ? trim((string) $m['attachment']) : (!empty($m['attachment_token']) ? trim((string) $m['attachment_token']) : null);
 
-            if ($amount <= 0.005) {
+            if ($amount < 0 || $tender <= 0.005) {
                 throw ValidationException::withMessages([
                     "methods.{$idx}.amount" => 'Jumlah pembayaran per metode harus lebih besar dari 0.',
                 ]);
@@ -249,9 +251,21 @@ class PosKasBonSettlementService
             }
 
             $isCash = (bool) $pm->is_cash;
-            $tenderTotal += $amount;
+            if (!$isCash) {
+                if ($amount <= 0.005 || abs($tender - $amount) > 0.005) {
+                    throw ValidationException::withMessages([
+                        "methods.{$idx}.amount" => "Jumlah metode non-tunai {$pm->name} harus lebih besar dari 0 dan sama dengan uang diterima.",
+                    ]);
+                }
+            } elseif ($amount > $tender + 0.005) {
+                throw ValidationException::withMessages([
+                    "methods.{$idx}.tender_amount" => 'Uang tunai diterima tidak boleh lebih kecil dari jumlah yang diterapkan.',
+                ]);
+            }
+
+            $tenderTotal += $tender;
             if ($isCash) {
-                $cashTenderTotal += $amount;
+                $cashTenderTotal += $tender;
             }
 
             $methodSum += $amount;
@@ -288,8 +302,10 @@ class PosKasBonSettlementService
             $normalizedMethods[] = [
                 'payment_method_id' => $pmId,
                 'payment_method_name' => $pm->name,
+                'is_cash' => $isCash,
                 'amount' => $amount,
-                'tender_amount' => $amount,
+                'tender_amount' => $tender,
+                'change_amount' => 0.0,
                 'reference' => $reference,
                 'note' => $methodNote,
                 'attachment' => $resolvedAttachment,
@@ -486,11 +502,49 @@ class PosKasBonSettlementService
                     ]);
                 }
 
-                if ($amountToPay > $currentLiveDue) {
+                if ($amountToPay > $currentLiveDue + 0.005) {
                     throw ValidationException::withMessages([
                         'amount' => "Jumlah pembayaran (Rp " . number_format($amountToPay, 0, ',', '.') . ") melebihi sisa utang saat ini (Rp " . number_format($currentLiveDue, 0, ',', '.') . ").",
                     ]);
                 }
+
+                // Recompute authoritative applied amounts (minor units) from tender and locked live due
+                $dueMinor = (int) round($currentLiveDue * 100);
+                $nonCashMinor = 0;
+                foreach ($normalizedMethods as $m) {
+                    if (!$m['is_cash']) {
+                        $nonCashMinor += (int) round($m['amount'] * 100);
+                    }
+                }
+
+                if ($nonCashMinor > $dueMinor) {
+                    throw ValidationException::withMessages([
+                        'amount' => "Total pembayaran non-tunai (Rp " . number_format($nonCashMinor / 100, 0, ',', '.') . ") melebihi sisa utang saat ini (Rp " . number_format($currentLiveDue, 0, ',', '.') . ").",
+                    ]);
+                }
+
+                $cashCapacityMinor = $dueMinor - $nonCashMinor;
+                $changeMinorTotal = 0;
+                foreach ($normalizedMethods as $i => $m) {
+                    if (!$m['is_cash']) {
+                        continue;
+                    }
+                    $tenderMinor = (int) round($m['tender_amount'] * 100);
+                    $appliedMinor = min($tenderMinor, $cashCapacityMinor);
+                    $cashCapacityMinor -= $appliedMinor;
+
+                    if ((int) round($m['amount'] * 100) !== $appliedMinor) {
+                        throw ValidationException::withMessages([
+                            "methods.{$i}.amount" => 'Jumlah tunai yang diterapkan tidak sesuai dengan sisa utang saat ini. Silakan tinjau ulang.',
+                        ]);
+                    }
+
+                    $normalizedMethods[$i]['amount'] = round($appliedMinor / 100, 2);
+                    $normalizedMethods[$i]['change_amount'] = round(($tenderMinor - $appliedMinor) / 100, 2);
+                    $changeMinorTotal += $tenderMinor - $appliedMinor;
+                }
+                $changeTotal = round($changeMinorTotal / 100, 2);
+
 
                 // 6. Generate collection reference
                 $collectionRef = 'KBC-' . now()->format('YmdHis') . '-' . strtoupper(substr(uniqid(), -4));
@@ -554,8 +608,8 @@ class PosKasBonSettlementService
                     $pmModel = PaymentMethod::findOrFail($m['payment_method_id']);
                     $isCash = (bool) $pmModel->is_cash;
                     $methodAmount = $m['amount'];
-                    $methodTender = $methodAmount;
-                    $methodChange = 0.0;
+                    $methodTender = $m['tender_amount'];
+                    $methodChange = $m['change_amount'];
 
                     $collectionMethod = PosKasBonCollectionMethod::create([
                         'pos_kas_bon_collection_id' => $collection->id,
@@ -569,6 +623,11 @@ class PosKasBonSettlementService
                         'evidence_path' => $m['attachment'] ?? null,
                         'notes' => $m['note'] ?? null,
                     ]);
+
+                    // Fully returned cash tender: no Sale allocation
+                    if ($methodAmount <= 0.005) {
+                        continue;
+                    }
 
                     // Sales context for priority planner
                     $salesContext = [];

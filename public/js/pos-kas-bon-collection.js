@@ -766,44 +766,77 @@ window.PosKasBonCollection = (function () {
         calculatePaymentSummary();
     }
 
+    // Pure settlement math (minor units). Entered Jumlah is money received (tender);
+    // applied amounts are derived: non-cash applies fully, cash applies up to remaining due
+    // in submitted order, the excess is change.
+    function computeSettlement(methods, liveDue) {
+        const toMinor = v => Math.round((Number(v) || 0) * 100);
+        const dueMinor = toMinor(liveDue);
+        let nonCashMinor = 0;
+        let cashTenderMinor = 0;
+        (methods || []).forEach(m => {
+            if (m.is_cash) cashTenderMinor += toMinor(m.amount);
+            else nonCashMinor += toMinor(m.amount);
+        });
+        let capacity = Math.max(0, dueMinor - nonCashMinor);
+        let appliedCashMinor = 0;
+        const rows = (methods || []).map(m => {
+            const tenderMinor = toMinor(m.amount);
+            let appliedMinor = tenderMinor;
+            if (m.is_cash) {
+                appliedMinor = Math.min(tenderMinor, capacity);
+                capacity -= appliedMinor;
+                appliedCashMinor += appliedMinor;
+            }
+            return {
+                amount: appliedMinor / 100,
+                tender_amount: tenderMinor / 100,
+                change_amount: (tenderMinor - appliedMinor) / 100,
+            };
+        });
+        const appliedMinor = Math.min(nonCashMinor, dueMinor) + appliedCashMinor;
+        return {
+            rows: rows,
+            nonCashTotal: nonCashMinor / 100,
+            cashTender: cashTenderMinor / 100,
+            appliedTotal: appliedMinor / 100,
+            change: (cashTenderMinor - appliedCashMinor) / 100,
+            remainingDebt: Math.max(0, dueMinor - appliedMinor) / 100,
+            nonCashExceedsDue: nonCashMinor > dueMinor,
+        };
+    }
+
     // Real-time payment calculation & button state
     function calculatePaymentSummary() {
-        let derivedPaymentAmount = 0;
-
-        selectedMethods.forEach(m => {
-            const amt = Number(m.amount) || 0;
-            derivedPaymentAmount += amt;
-        });
-
-        amountToPay = Math.round(derivedPaymentAmount * 100) / 100;
         const liveDue = Number(currentReview?.live_due) || 0;
-        const remainingDebt = Math.max(0, Math.round((liveDue - amountToPay) * 100) / 100);
+        const settlement = computeSettlement(selectedMethods, liveDue);
+        amountToPay = settlement.appliedTotal;
 
         const totalPaymentEl = document.getElementById('pos-kb-calc-total-payment');
         if (totalPaymentEl) totalPaymentEl.textContent = formatRp(amountToPay);
 
         const remainingDebtEl = document.getElementById('pos-kb-calc-remaining-debt');
         if (remainingDebtEl) {
-            if (amountToPay > (liveDue + 0.005)) {
-                remainingDebtEl.textContent = formatRp(0) + ' (Melebihi hutang)';
+            if (settlement.nonCashExceedsDue) {
+                remainingDebtEl.textContent = formatRp(0) + ' (Non-tunai melebihi hutang)';
                 remainingDebtEl.className = 'text-danger font-weight-bold';
             } else {
-                remainingDebtEl.textContent = formatRp(remainingDebt);
+                remainingDebtEl.textContent = formatRp(settlement.remainingDebt);
                 remainingDebtEl.className = 'font-weight-bold';
             }
         }
 
         const cashTenderEl = document.getElementById('pos-kb-calc-cash-tender');
-        if (cashTenderEl) cashTenderEl.textContent = formatRp(0);
+        if (cashTenderEl) cashTenderEl.textContent = formatRp(settlement.cashTender);
 
         const changeEl = document.getElementById('pos-kb-calc-change');
-        if (changeEl) changeEl.textContent = formatRp(0);
+        if (changeEl) changeEl.textContent = formatRp(settlement.change);
 
         // Validation for submit button
         const submitBtn = document.getElementById('pos-kb-submit-payment');
         let isValid = true;
 
-        if (amountToPay <= 0.005 || amountToPay > (liveDue + 0.005)) {
+        if (amountToPay <= 0.005 || settlement.nonCashExceedsDue) {
             isValid = false;
         }
         if (selectedMethods.length === 0) {
@@ -860,10 +893,11 @@ window.PosKasBonCollection = (function () {
             if (!currentAttemptIdempotencyKey) {
                 currentAttemptIdempotencyKey = 'kb-col-' + Date.now() + '-' + Math.random().toString(36).substring(2, 9);
             }
-            const methodsPayload = selectedMethods.map(m => ({
+            const settlement = computeSettlement(selectedMethods, Number(currentReview?.live_due) || 0);
+            const methodsPayload = selectedMethods.map((m, idx) => ({
                 payment_method_id: m.payment_method_id,
-                amount: m.amount,
-                tender_amount: m.amount,
+                amount: settlement.rows[idx].amount,
+                tender_amount: settlement.rows[idx].tender_amount,
                 note: m.note ? m.note.trim() : null,
                 reference: m.reference ? m.reference.trim() : null,
                 attachment: m.attachment || m.attachment_token || null,
@@ -914,8 +948,17 @@ window.PosKasBonCollection = (function () {
         document.getElementById('pos-kb-res-ref').textContent = res.reference || '-';
         document.getElementById('pos-kb-res-amount').textContent = formatRp(res.amount_collected);
         
+        const tenderRow = document.getElementById('pos-kb-res-tender-row');
+        const tenderEl = document.getElementById('pos-kb-res-tender');
+        if (Number(res.change_total) > 0) {
+            if (tenderRow) tenderRow.classList.remove('d-none');
+            if (tenderEl) tenderEl.textContent = formatRp(res.tender_total);
+        } else if (tenderRow) {
+            tenderRow.classList.add('d-none');
+        }
+
         const changeRow = document.getElementById('pos-kb-res-change-row');
-        if (res.change_total > 0) {
+        if (Number(res.change_total) > 0) {
             if (changeRow) changeRow.classList.remove('d-none');
             document.getElementById('pos-kb-res-change').textContent = formatRp(res.change_total);
         } else {
@@ -1067,5 +1110,6 @@ window.PosKasBonCollection = (function () {
         selectCandidate: selectCandidate,
         loadReview: loadReview,
         resetState: resetState,
+        computeSettlement: computeSettlement,
     };
 })();

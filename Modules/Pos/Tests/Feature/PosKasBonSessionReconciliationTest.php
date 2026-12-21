@@ -4,7 +4,6 @@ namespace Modules\Pos\Tests\Feature;
 
 use App\Models\User;
 use Carbon\Carbon;
-use DomainException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Modules\Setting\Entities\ChartOfAccount;
@@ -509,13 +508,8 @@ class PosKasBonSessionReconciliationTest extends TestCase
         $this->assertEquals(150000, $ntSummary['expected_cash_total']); // 100k float + 50k cash
     }
 
-    public function test_split_owner_collection_does_not_duplicate_session_collection_totals_or_cash_events(): void
+    protected function createSplitOwnerKasBonTransaction(): PosTransaction
     {
-        $session = $this->createOpenSession($this->terminal);
-        $reviewService = app(\Modules\Pos\Services\PosKasBonReviewService::class);
-        $settlementService = app(PosKasBonSettlementService::class);
-
-        // Kas Bon transaction with 2 child sales (Owner A 40k, Owner B 60k, total 100k)
         $customer = Customer::create([
             'setting_id' => $this->setting->id,
             'customer_name' => 'Split Cust',
@@ -658,6 +652,145 @@ class PosKasBonSessionReconciliationTest extends TestCase
             'product_tax_amount' => 0,
         ]);
 
+
+        return $trx;
+    }
+
+    public function test_excess_cash_and_mixed_collections_reconcile_gross_tender_change_and_net_cash(): void
+    {
+        $originSession = PosSession::create([
+            'setting_id' => $this->setting->id,
+            'terminal_id' => $this->terminal->id,
+            'cashier_user_id' => $this->cashier->id,
+            'status' => PosSession::STATUS_CLOSED,
+            'opening_float_total' => 100000,
+            'expected_cash_total' => 100000,
+            'counted_cash_total' => 100000,
+            'variance_total' => 0,
+            'opened_at' => now()->subDay(),
+            'closed_at' => now()->subDay()->addHours(8),
+        ]);
+        $session = $this->createOpenSession($this->terminal);
+        $reviewService = app(\Modules\Pos\Services\PosKasBonReviewService::class);
+        $settlementService = app(PosKasBonSettlementService::class);
+        $summaryService = app(PosSessionSummaryService::class);
+
+        // 1. Cash-only: debt 150k, cash 200k -> applied 150k, change 50k
+        $kb1 = $this->createKasBonTransaction(150000, 0, $originSession);
+        $settlementService->collect(
+            posTransactionId: $kb1['transaction']->id,
+            receivingSessionId: $session->id,
+            actorUserId: $this->cashier->id,
+            fingerprint: $reviewService->review($kb1['transaction'])['fingerprint'],
+            amountToPay: 150000,
+            methods: [
+                ['payment_method_id' => $this->cashMethod->id, 'amount' => 150000, 'tender_amount' => 200000],
+            ],
+            idempotencyKey: 'recon-over-' . uniqid()
+        );
+
+        // 2. Mixed: debt 150k, transfer 100k + cash 100k -> cash applied 50k, change 50k
+        $kb2 = $this->createKasBonTransaction(150000, 0, $originSession);
+        $settlementService->collect(
+            posTransactionId: $kb2['transaction']->id,
+            receivingSessionId: $session->id,
+            actorUserId: $this->cashier->id,
+            fingerprint: $reviewService->review($kb2['transaction'])['fingerprint'],
+            amountToPay: 150000,
+            methods: [
+                ['payment_method_id' => $this->transferMethod->id, 'amount' => 100000, 'tender_amount' => 100000, 'reference' => 'TRF-RECON'],
+                ['payment_method_id' => $this->cashMethod->id, 'amount' => 50000, 'tender_amount' => 100000],
+            ],
+            idempotencyKey: 'recon-mixed-' . uniqid()
+        );
+
+        $summary = $summaryService->getSummary($session->id, $this->cashier->id, $this->setting->id);
+        $this->assertEquals(0, $summary['sales_total']);
+        $this->assertEquals(2, $summary['kas_bon_collections_count']);
+        $this->assertEquals(300000, $summary['kas_bon_collection_total']);
+        $this->assertEquals(300000, $summary['kas_bon_cash_tendered_total']);
+        $this->assertEquals(100000, $summary['kas_bon_change_total']);
+        $this->assertEquals(200000, $summary['kas_bon_net_cash_total']);
+        $this->assertEquals(100000, $summary['kas_bon_non_cash_total']);
+
+        // Float 100k + net cash 200k; cache agrees with signed ledger
+        $this->assertEquals(300000, $summary['expected_cash_total']);
+        $this->assertEquals($summary['expected_cash_total'], $summary['cached_expected_cash_total']);
+        $session->refresh();
+        $this->assertEquals(300000, (float) $session->expected_cash_total);
+
+        $in = (float) PosSessionCashEvent::where('pos_session_id', $session->id)
+            ->where('event_type', PosSessionCashEvent::EVENT_KAS_BON_COLLECTION_IN)->sum('amount');
+        $out = (float) PosSessionCashEvent::where('pos_session_id', $session->id)
+            ->where('event_type', PosSessionCashEvent::EVENT_CHANGE_OUT)->sum('amount');
+        $this->assertEquals(300000, $in);
+        $this->assertEquals(100000, $out);
+        $this->assertEquals(2, PosSessionCashEvent::where('pos_session_id', $session->id)
+            ->where('event_type', PosSessionCashEvent::EVENT_CHANGE_OUT)->count());
+
+        // Original session untouched
+        $originSummary = $summaryService->getSummary($originSession->id, $this->cashier->id, $this->setting->id);
+        $this->assertEquals(0, $originSummary['kas_bon_collection_total']);
+        $this->assertEquals(0, PosSessionCashEvent::where('pos_session_id', $originSession->id)
+            ->whereIn('event_type', [PosSessionCashEvent::EVENT_KAS_BON_COLLECTION_IN, PosSessionCashEvent::EVENT_CHANGE_OUT])->count());
+
+        // Closing with counted = expected yields zero variance
+        $session->update([
+            'status' => PosSession::STATUS_CLOSED,
+            'closed_at' => now(),
+            'counted_cash_total' => 300000,
+            'variance_total' => 0,
+        ]);
+        $today = now()->format('Y-m-d');
+        $row = collect(app(PosReconciliationService::class)->getSessionReconciliation($this->setting->id, $today, $today))
+            ->firstWhere('session_id', $session->id) ?? app(PosReconciliationService::class)->getSessionReconciliation($this->setting->id, $today, $today)[0];
+        $this->assertEquals(300000, $row['pos_kas_bon_collection_total']);
+        $this->assertEquals(300000, $row['pos_kas_bon_allocated_total']);
+        $this->assertFalse($row['has_mismatch']);
+    }
+
+    public function test_split_owner_excess_cash_collection_counts_once_with_single_change_outflow(): void
+    {
+        $session = $this->createOpenSession($this->terminal);
+        $trx = $this->createSplitOwnerKasBonTransaction();
+        $review = app(\Modules\Pos\Services\PosKasBonReviewService::class)->review($trx);
+
+        $collection = app(PosKasBonSettlementService::class)->collect(
+            posTransactionId: $trx->id,
+            receivingSessionId: $session->id,
+            actorUserId: $this->cashier->id,
+            fingerprint: $review['fingerprint'],
+            amountToPay: 100000,
+            methods: [
+                ['payment_method_id' => $this->cashMethod->id, 'amount' => 100000, 'tender_amount' => 150000],
+            ],
+            idempotencyKey: 'split-over-' . uniqid()
+        );
+
+        $this->assertEquals(100000, (float) $collection->allocations->sum('amount'));
+        $this->assertCount(2, $collection->allocations);
+
+        $summary = app(PosSessionSummaryService::class)->getSummary($session->id, $this->cashier->id, $this->setting->id);
+        $this->assertEquals(1, $summary['kas_bon_collections_count']);
+        $this->assertEquals(100000, $summary['kas_bon_collection_total']);
+        $this->assertEquals(150000, $summary['kas_bon_cash_tendered_total']);
+        $this->assertEquals(50000, $summary['kas_bon_change_total']);
+        $this->assertEquals(100000, $summary['kas_bon_net_cash_total']);
+        $this->assertEquals(200000, $summary['expected_cash_total']);
+        $this->assertEquals(1, PosSessionCashEvent::where('pos_session_id', $session->id)
+            ->where('event_type', PosSessionCashEvent::EVENT_CHANGE_OUT)->count());
+        $this->assertEquals(1, PosSessionCashEvent::where('pos_session_id', $session->id)
+            ->where('event_type', PosSessionCashEvent::EVENT_KAS_BON_COLLECTION_IN)->count());
+    }
+
+    public function test_split_owner_collection_does_not_duplicate_session_collection_totals_or_cash_events(): void
+    {
+        $session = $this->createOpenSession($this->terminal);
+        $reviewService = app(\Modules\Pos\Services\PosKasBonReviewService::class);
+        $settlementService = app(PosKasBonSettlementService::class);
+
+        // Kas Bon transaction with 2 child sales (Owner A 40k, Owner B 60k, total 100k)
+        $trx = $this->createSplitOwnerKasBonTransaction();
         $review = $reviewService->review($trx);
         $this->assertEquals(100000, $review['live_due']);
 
@@ -816,16 +949,16 @@ class PosKasBonSessionReconciliationTest extends TestCase
         $this->assertEquals(250000, $dropResult['expected_cash_before']);
         $this->assertEquals(50000, $dropResult['expected_cash_after']);
 
-        // Attempting to drop 60,000 when only 50,000 remains must be rejected
-        $this->expectException(DomainException::class);
-        $this->expectExceptionMessage('Safe drop amount cannot exceed expected cash.');
-
-        $safeDropService->createSafeDrop(
+        // Pickups above expected cash are allowed (pos-cash-pickup-live-expected); balance may go negative
+        $overdraftResult = $safeDropService->createSafeDrop(
             settingId: $this->setting->id,
             sessionId: $session->id,
             actorUserId: $this->cashier->id,
             amount: 60000
         );
+
+        $this->assertEquals(50000, $overdraftResult['expected_cash_before']);
+        $this->assertEquals(-10000, $overdraftResult['expected_cash_after']);
     }
 
     public function test_threshold_breach_detection_accounts_for_collection_net_cash(): void

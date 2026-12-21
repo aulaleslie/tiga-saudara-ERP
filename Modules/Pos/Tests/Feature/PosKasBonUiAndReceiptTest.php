@@ -635,8 +635,9 @@ class PosKasBonUiAndReceiptTest extends TestCase
         $this->assertStringNotContainsString('id="pos-kb-btn-pay-full"', $content);
         $this->assertStringNotContainsString('id="pos-kb-calc-remaining"', $content);
         $this->assertStringNotContainsString('Tender / Bukti', $content);
-        $this->assertStringNotContainsString('id="pos-kb-calc-cash-tender"', $content);
-        $this->assertStringNotContainsString('id="pos-kb-calc-change"', $content);
+        $this->assertStringContainsString('id="pos-kb-calc-cash-tender"', $content);
+        $this->assertStringContainsString('id="pos-kb-calc-change"', $content);
+        $this->assertStringContainsString('Kembalian Tunai', $content);
 
         // Check unauthorized user without pos.kasBon.collect
         $this->cashier->revokePermissionTo('pos.kasBon.collect');
@@ -670,7 +671,7 @@ class PosKasBonUiAndReceiptTest extends TestCase
                 [
                     'payment_method_id' => $this->cashMethod->id,
                     'amount' => 40000,
-                    'tender_amount' => 50000,
+                    'tender_amount' => 40000,
                 ],
             ],
             'idempotency_key' => $idempotencyKey,
@@ -959,6 +960,116 @@ class PosKasBonUiAndReceiptTest extends TestCase
         $this->assertStringNotContainsString('id="pos-receipt-note"', $missingTrxHtml);
         $this->assertStringNotContainsString('Catatan:', $missingTrxHtml);
         $this->assertStringNotContainsString('Catatan koleksi internal', $missingTrxHtml);
+    }
+
+    protected function kasBonFingerprint(array $kb): string
+    {
+        return $this->actingAs($this->cashier)
+            ->withSession(['setting_id' => $this->setting->id])
+            ->getJson(route('pos.kas-bon.review', ['transaction_id' => $kb['transaction']->id]))
+            ->json('data.fingerprint');
+    }
+
+    protected function postKasBonCollect(array $kb, array $payload)
+    {
+        return $this->actingAs($this->cashier)
+            ->withSession(['setting_id' => $this->setting->id])
+            ->postJson(route('pos.kas-bon.collect', ['transaction_id' => $kb['transaction']->id]), $payload);
+    }
+
+    public function test_collect_endpoint_accepts_cash_above_debt_and_receipt_shows_change_stably(): void
+    {
+        $kb = $this->createKasBonTransaction(150000, 0);
+
+        $res = $this->postKasBonCollect($kb, [
+            'fingerprint' => $this->kasBonFingerprint($kb),
+            'amount_to_pay' => 150000,
+            'methods' => [
+                ['payment_method_id' => $this->cashMethod->id, 'amount' => 150000, 'tender_amount' => 200000, 'note' => 'Lunas tunai'],
+            ],
+            'idempotency_key' => 'over-tender-' . uniqid(),
+        ]);
+
+        $res->assertOk()
+            ->assertJsonPath('amount_collected', 150000)
+            ->assertJsonPath('tender_total', 200000)
+            ->assertJsonPath('change_total', 50000)
+            ->assertJsonPath('remaining_debt', 0);
+
+        $collectionId = $res->json('collection_id');
+        $print = $this->actingAs($this->cashier)
+            ->withSession(['setting_id' => $this->setting->id])
+            ->get(route('pos.kas-bon.collections.receipt', ['collection_id' => $collectionId]));
+        $print->assertOk();
+        $html = $print->getContent();
+        $this->assertStringContainsString('Jumlah Dibayar (Diterapkan)', $html);
+        $this->assertStringContainsString('150.000', $html);
+        $this->assertStringContainsString('200.000', $html);
+        $this->assertStringContainsString('50.000', $html);
+        $this->assertStringContainsString('Kembalian', $html);
+
+        // Later bill change must not alter the reprinted facts
+        $kb['sale']->update(['total_amount' => 175000]);
+        $this->cashier->givePermissionTo('pos.receipts.reprint');
+        $reprint = $this->actingAs($this->cashier)
+            ->withSession(['setting_id' => $this->setting->id])
+            ->get(route('pos.kas-bon.collections.receipt.reprint', ['collection_id' => $collectionId]));
+        $reprint->assertOk();
+        $reprintHtml = $reprint->getContent();
+        $this->assertStringContainsString('200.000', $reprintHtml);
+        $this->assertStringContainsString('Diterima', $reprintHtml);
+        $this->assertStringContainsString('Kembalian', $reprintHtml);
+    }
+
+    public function test_collect_endpoint_mixed_payment_with_excess_cash_shows_applied_methods(): void
+    {
+        $kb = $this->createKasBonTransaction(150000, 0);
+
+        $res = $this->postKasBonCollect($kb, [
+            'fingerprint' => $this->kasBonFingerprint($kb),
+            'amount_to_pay' => 150000,
+            'methods' => [
+                ['payment_method_id' => $this->transferMethod->id, 'amount' => 100000, 'reference' => 'TRF-MIX-1'],
+                ['payment_method_id' => $this->cashMethod->id, 'amount' => 50000, 'tender_amount' => 100000],
+            ],
+            'idempotency_key' => 'mixed-over-' . uniqid(),
+        ]);
+
+        $res->assertOk()
+            ->assertJsonPath('amount_collected', 150000)
+            ->assertJsonPath('change_total', 50000);
+
+        $html = $this->actingAs($this->cashier)
+            ->withSession(['setting_id' => $this->setting->id])
+            ->get(route('pos.kas-bon.collections.receipt', ['collection_id' => $res->json('collection_id')]))
+            ->getContent();
+        $this->assertStringContainsString('Diterima', $html);
+        $this->assertStringContainsString('100.000', $html);
+    }
+
+    public function test_collect_endpoint_rejects_non_cash_excess_and_malformed_requests(): void
+    {
+        $kb = $this->createKasBonTransaction(150000, 0);
+        $fingerprint = $this->kasBonFingerprint($kb);
+
+        $bad = [
+            [160000, [['payment_method_id' => $this->transferMethod->id, 'amount' => 160000, 'reference' => 'TRF-X']]],
+            [150000, [['payment_method_id' => $this->cashMethod->id, 'amount' => 150000, 'tender_amount' => -1]]],
+            [150000, [['payment_method_id' => $this->cashMethod->id, 'amount' => -5, 'tender_amount' => 200000]]],
+            [100000, [['payment_method_id' => $this->transferMethod->id, 'amount' => 100000, 'tender_amount' => 150000, 'reference' => 'TRF-Y']]],
+            [140000, [['payment_method_id' => $this->cashMethod->id, 'amount' => 140000, 'tender_amount' => 200000]]],
+        ];
+
+        foreach ($bad as $i => [$amount, $methods]) {
+            $this->postKasBonCollect($kb, [
+                'fingerprint' => $fingerprint,
+                'amount_to_pay' => $amount,
+                'methods' => $methods,
+                'idempotency_key' => 'bad-' . $i . '-' . uniqid(),
+            ])->assertStatus(422);
+        }
+
+        $this->assertEquals(0, \Modules\Pos\Entities\PosKasBonCollection::count());
     }
 
     private function assertKasBonNoteControlState(string $html, bool $expectedChecked): void

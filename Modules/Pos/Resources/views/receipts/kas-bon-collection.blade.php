@@ -316,7 +316,7 @@
 
     <table class="totals-table">
         <tr>
-            <td style="text-align: left;">Jumlah Dibayar</td>
+            <td style="text-align: left;">Jumlah Dibayar (Diterapkan)</td>
             <td style="text-align: right; font-weight: 700;">{{ format_currency($amountCollected) }}</td>
         </tr>
     </table>
@@ -335,6 +335,14 @@
                         {{ format_currency($m->amount) }}
                     </td>
                 </tr>
+                @if((float) $m->change_amount > 0)
+                <tr>
+                    <td style="text-align: left; font-size: 9px; font-weight: 400; padding-left: 8px;">
+                        Diterima {{ format_currency($m->tender_amount) }}, kembali {{ format_currency($m->change_amount) }}
+                    </td>
+                    <td></td>
+                </tr>
+                @endif
             @endforeach
         @elseif(!empty($snapshot['methods']))
             @foreach($snapshot['methods'] as $m)
