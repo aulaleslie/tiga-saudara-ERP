@@ -549,12 +549,20 @@ class PosTransactionSnapshotMapper
         $lineMeta = $line->line_meta ?? [];
         $priceSource = $lineMeta['price_source'] ?? 'BASE';
         $bundleId = $lineMeta['bundle_id'] ?? null;
+        $lineConversionId = $line->conversion_id !== null ? (int) $line->conversion_id : null;
+        $conversionIdentity = $priceSource === 'PACKED'
+            ? \Modules\Pos\Support\PosMergeKeyGenerator::resolvePackedConversionIdentity(
+                is_array($lineMeta['pricing_basis'] ?? null) ? $lineMeta['pricing_basis'] : null,
+                $lineConversionId,
+                $line->id !== null ? (int) $line->id : null
+            )
+            : $lineConversionId;
 
         return \Modules\Pos\Support\PosMergeKeyGenerator::build(
             (int) $line->product_id,
             (float) $line->unit_price,
             $line->tax_id !== null ? (int) $line->tax_id : null,
-            $line->conversion_id !== null ? (int) $line->conversion_id : null,
+            $conversionIdentity,
             $bundleId !== null ? (int) $bundleId : null,
             $tier,
             $priceSource

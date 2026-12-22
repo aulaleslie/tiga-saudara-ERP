@@ -11,7 +11,7 @@ class PosMergeKeyGenerator
         int $productId,
         float $unitPrice,
         ?int $taxId,
-        ?int $conversionId = null,
+        int|string|null $conversionId = null,
         ?int $bundleId = null,
         ?string $tier = null,
         string $priceSource = 'BASE'
@@ -22,12 +22,33 @@ class PosMergeKeyGenerator
         $tierStr = $tier ?? 'null';
 
         if ($priceSource === 'PACKED') {
-            // Invariant: This relies on the one-box-conversion-per-product invariant.
-            // If a product can ever have multiple conversions, this key would wrongly merge two different box types.
-            // If buildPricingBasis ever stops assuming "first conversion", this key must be revisited.
-            return "{$productId}:PACKED:{$taxIdStr}:{$tierStr}:{$bundleIdStr}";
+            return "{$productId}:PACKED:{$taxIdStr}:{$tierStr}:{$bundleIdStr}:{$conversionIdStr}";
         }
 
         return "{$productId}:" . round($unitPrice, 2) . ":{$taxIdStr}:{$conversionIdStr}:{$bundleIdStr}";
+    }
+
+    /**
+     * Resolve the effective conversion identity for a PACKED line's merge key.
+     *
+     * @param  array<string, mixed>|null  $pricingBasis
+     */
+    public static function resolvePackedConversionIdentity(
+        ?array $pricingBasis,
+        ?int $lineConversionId = null,
+        ?int $legacyLineId = null
+    ): int|string {
+        $basisConversionId = (int) ($pricingBasis['conversion_id'] ?? 0);
+        if ($basisConversionId > 0) {
+            return $basisConversionId;
+        }
+
+        if ($lineConversionId !== null && $lineConversionId > 0) {
+            return $lineConversionId;
+        }
+
+        return $legacyLineId !== null && $legacyLineId > 0
+            ? 'legacy:' . $legacyLineId
+            : 'legacy';
     }
 }

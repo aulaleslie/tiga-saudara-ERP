@@ -186,7 +186,7 @@ class PosCartService
             $taxRate = (float) ($priceResolution['tax_rate'] ?? 0.0);
         } else {
             // Check if product has box conversion - if so, use packing pricing
-            $pricingBasis = $this->buildPricingBasis($settingId, $product->id, $selectedCustomerId);
+            $pricingBasis = $this->buildPricingBasis($settingId, $product->id, $selectedCustomerId, $conversion?->id);
 
             if ($pricingBasis !== null) {
                 // Product has box conversion - use packing pricing
@@ -241,11 +241,14 @@ class PosCartService
 
         // Build merge key to determine if we should merge with existing line
         // Use cached tier to avoid DB query
+        $mergeConversionIdentity = $priceSource === 'PACKED'
+            ? PosMergeKeyGenerator::resolvePackedConversionIdentity($pricingBasis, $conversionId)
+            : $conversionId;
         $mergeKey = PosMergeKeyGenerator::build(
             $product->id,
             $unitPrice,
             $taxId,
-            $conversionId,
+            $mergeConversionIdentity,
             $bundleId,
             $selectedCustomerTier,
             $priceSource
@@ -278,10 +281,14 @@ class PosCartService
             ]);
 
             if ($priceSource === 'PACKED' && $pricingBasis !== null) {
+                $effectiveBasis = is_array($existingLine['pricing_basis'] ?? null)
+                    ? $existingLine['pricing_basis']
+                    : $pricingBasis;
                 // Use cached tier to avoid DB query
                 $pricingService = new PackedLinePricingService();
-                $priceResult = $pricingService->price($newQty, $selectedCustomerTier, $pricingBasis);
+                $priceResult = $pricingService->price($newQty, $selectedCustomerTier, $effectiveBasis);
 
+                $updatedLine['pricing_basis'] = $effectiveBasis;
                 $updatedLine['unit_price'] = round($priceResult['blended_unit_price'] / 100.0, 2);
                 $updatedLine['line_total'] = $priceResult['line_total_minor'];
                 $updatedLine['breakdown'] = $priceResult['breakdown'];
@@ -715,12 +722,17 @@ class PosCartService
             $priceSource = (string) ($line['price_source'] ?? 'BASE');
 
             if ($priceSource === 'PACKED') {
+                $packedConversionIdentity = PosMergeKeyGenerator::resolvePackedConversionIdentity(
+                    is_array($line['pricing_basis'] ?? null) ? $line['pricing_basis'] : null,
+                    $conversionIdForKey,
+                    isset($line['line_id']) ? (int) $line['line_id'] : (int) $lineId
+                );
                 $line['merge_key'] = PosMergeKeyGenerator::build(
                     $productId,
                     $line['unit_price'],
                     $line['tax_id'] ?? null,
-                    $conversionIdForKey,
-                    null,
+                    $packedConversionIdentity,
+                    $bundleIdForKey,
                     $customerTier,
                     'PACKED'
                 );
@@ -1611,8 +1623,9 @@ class PosCartService
         }
 
         // Packed row: re-run packed pricing for the current quantity and tier.
+        $lineConversionId = (int) ($line['conversion_id'] ?? 0) > 0 ? (int) $line['conversion_id'] : null;
         $pricingBasis = $line['pricing_basis']
-            ?? $this->buildPricingBasis($settingId, (int) ($line['product_id'] ?? 0), $selectedCustomerId);
+            ?? $this->buildPricingBasis($settingId, (int) ($line['product_id'] ?? 0), $selectedCustomerId, $lineConversionId);
 
         if ($pricingBasis !== null) {
             $priceResult = (new PackedLinePricingService())->price(
@@ -2666,7 +2679,12 @@ class PosCartService
      * @return string
      */
 
-    private function buildPricingBasis(int $settingId, int $productId, ?int $selectedCustomerId): ?array
+    private function buildPricingBasis(
+        int $settingId,
+        int $productId,
+        ?int $selectedCustomerId,
+        ?int $selectedConversionId = null
+    ): ?array
     {
         $priceRow = ProductPrice::query()
             ->forProduct($productId)
@@ -2682,10 +2700,15 @@ class PosCartService
             return null;
         }
 
-        $candidateConversions = ProductUnitConversion::query()
+        $candidateQuery = ProductUnitConversion::query()
             ->where('product_id', $productId)
-            ->with(['unit', 'baseUnit'])
-            ->get();
+            ->with(['unit', 'baseUnit']);
+
+        if ($selectedConversionId !== null && $selectedConversionId > 0) {
+            $candidateQuery->whereKey($selectedConversionId);
+        }
+
+        $candidateConversions = $candidateQuery->get();
 
         if ($candidateConversions->isEmpty()) {
             return null;
@@ -2738,6 +2761,7 @@ class PosCartService
         $baseUnitLabel = $boxConversion->baseUnit ? ($boxConversion->baseUnit->short_name ?: $boxConversion->baseUnit->name) : ($product->unit ? ($product->unit->short_name ?: $product->unit->name) : 'Unit');
 
         return [
+            'conversion_id' => (int) $boxConversion->id,
             'factor' => (int) $boxConversion->conversion_factor,
             'box_price' => $boxPrice,
             'base_price' => $basePrice,
