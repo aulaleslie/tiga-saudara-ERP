@@ -21,7 +21,8 @@ class PosTransactionService
         private readonly PosTransactionCodeGenerator $codeGenerator,
         private readonly PosTransactionPolicyService $policyService,
         private readonly PosCartActionAuthorizationService $actionAuthorizationService,
-        private readonly PosCartMutationLock $cartMutationLock
+        private readonly PosCartMutationLock $cartMutationLock,
+        private readonly ?PosTransactionListQuery $listQuery = null
     ) {}
 
     /**
@@ -178,41 +179,16 @@ class PosTransactionService
     /**
      * Return a paginated, filtered list of transactions for the setting.
      *
-     * @param  array<string, mixed>  $filters  with keys: status[], owner_user_id, q, date_from, date_to
+     * @param  array<string, mixed>  $filters  with keys: status[], owner_user_id, q, identity, customer_ids[], product_ids[], category_ids[], date_from, date_to
      */
     public function list(
         int $settingId,
         array $filters = [],
         int $perPage = 20
     ): LengthAwarePaginator {
-        $query = PosTransaction::query()
-            ->where('setting_id', $settingId)
-            ->with(['owner', 'customer']);
+        $listQuery = $this->listQuery ?? app(PosTransactionListQuery::class);
 
-        // Filter by status
-        if (!empty($filters['status']) && is_array($filters['status'])) {
-            $query->whereIn('status', $filters['status']);
-        }
-
-        // Filter by owner
-        if (!empty($filters['owner_user_id'])) {
-            $query->where('owner_user_id', $filters['owner_user_id']);
-        }
-
-        // Search by code
-        if (!empty($filters['q'])) {
-            $query->where('code', 'like', '%' . $filters['q'] . '%');
-        }
-
-        if (! empty($filters['date_from'])) {
-            $query->where('created_at', '>=', Carbon::createFromFormat('Y-m-d', (string) $filters['date_from'])->startOfDay());
-        }
-
-        if (! empty($filters['date_to'])) {
-            $query->where('created_at', '<=', Carbon::createFromFormat('Y-m-d', (string) $filters['date_to'])->endOfDay());
-        }
-
-        return $query->orderByDesc('created_at')->paginate($perPage);
+        return $listQuery->build($settingId, $filters)->paginate($perPage);
     }
 
     /**

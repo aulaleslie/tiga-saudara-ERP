@@ -345,5 +345,419 @@ class POSTransactionListTest extends PosTransactionFeatureTestCase
         $this->get(route('pos.transactions.show', ['transaction' => $transactionId]))
             ->assertOk()
             ->assertViewIs('pos::transactions.show');
+
+        // Safe same-origin return_to is preserved; external URLs fall back to index route
+        $safeReturn = '/pos/transactions?q=drill&date_mode=all&page=2';
+        $this->get(route('pos.transactions.show', ['transaction' => $transactionId, 'return_to' => $safeReturn]))
+            ->assertOk()
+            ->assertViewHas('backUrl', $safeReturn);
+
+        $this->get(route('pos.transactions.show', ['transaction' => $transactionId, 'return_to' => 'https://evil.example/pos/transactions']))
+            ->assertOk()
+            ->assertViewHas('backUrl', route('pos.transactions.index'));
+
+        $this->get(route('pos.transactions.show', ['transaction' => $transactionId, 'return_to' => '//evil.example/pos/transactions']))
+            ->assertOk()
+            ->assertViewHas('backUrl', route('pos.transactions.index'));
+    }
+
+    public function test_transaction_list_page_renders_search_controls_drawer_and_operator_guidance(): void
+    {
+        $setting = $this->createSetting('BIZ POS TXN LIST UI');
+        $user = $this->createUserForSetting($setting, 'POS TXN LIST UI USER', [
+            'pos.access',
+            'pos.transactions.view',
+        ]);
+
+        $this->actingAsInSetting($user, $setting);
+        $this->get(route('pos.transactions.index'))
+            ->assertOk()
+            ->assertSee('Kata Kunci')
+            ->assertSee('Barcode / Nomor Seri')
+            ->assertSee('Batasi tanggal')
+            ->assertSee('Dibuat')
+            ->assertSee('Semua tanggal')
+            ->assertSee('id="pos-transaction-per-page"', false)
+            ->assertSee('id="pos-transaction-page-numbers"', false)
+            ->assertSee('id="pos-transaction-page-jump-input"', false)
+            ->assertSee('id="pos-transaction-page-jump-btn"', false)
+            ->assertSee('pos-btn-primary', false)
+            ->assertSee('pos-btn-secondary', false)
+            ->assertSee('pos-btn-danger', false)
+            ->assertDontSee('line_meta')
+            ->assertDontSee('JSON_EXTRACT');
+    }
+
+    public function test_transaction_list_data_rejects_invalid_filter_shapes_modes_and_ids(): void
+    {
+        $setting = $this->createSetting('BIZ POS TXN LIST VALIDATION');
+        $user = $this->createUserForSetting($setting, 'POS TXN LIST VALIDATION USER', [
+            'pos.access',
+            'pos.transactions.view',
+        ]);
+
+        $this->actingAsInSetting($user, $setting);
+
+        $this->getJson(route('pos.transactions.data', ['date_mode' => 'weekly']))
+            ->assertStatus(422)
+            ->assertJsonValidationErrors(['date_mode']);
+
+        $this->getJson(route('pos.transactions.data', ['customer_ids' => '123']))
+            ->assertStatus(422)
+            ->assertJsonValidationErrors(['customer_ids']);
+
+        $this->getJson(route('pos.transactions.data', ['product_ids' => [0]]))
+            ->assertStatus(422)
+            ->assertJsonValidationErrors(['product_ids.0']);
+
+        $this->getJson(route('pos.transactions.data', ['category_ids' => ['abc']]))
+            ->assertStatus(422)
+            ->assertJsonValidationErrors(['category_ids.0']);
+
+        $this->getJson(route('pos.transactions.data', ['status' => ['UNKNOWN']]))
+            ->assertStatus(422)
+            ->assertJsonValidationErrors(['status.0']);
+
+        $this->getJson(route('pos.transactions.data', ['date_mode' => 'range']))
+            ->assertStatus(422)
+            ->assertJsonPath('code', 'INVALID_DATE_RANGE');
+    }
+
+    public function test_transaction_list_data_date_modes_respect_created_at_and_ignore_stale_bounds(): void
+    {
+        Carbon::setTestNow(Carbon::create(2026, 3, 12, 14, 0, 0));
+
+        try {
+            $setting = $this->createSetting('BIZ POS TXN LIST DATE MODES');
+            [$terminal] = $this->createTerminalWithLocation($setting);
+            $user = $this->createUserForSetting($setting, 'POS TXN LIST DATE MODES USER', [
+                'pos.access',
+                'pos.transactions.view',
+            ]);
+            $session = $this->openSession($setting, $terminal, $user);
+
+            $yesterdayCreated = PosTransaction::create([
+                'setting_id' => $setting->id,
+                'code' => 'DOC-TXN-YESTERDAY',
+                'status' => PosTransaction::STATUS_COMPLETED,
+                'created_by' => $user->id,
+                'owner_user_id' => $user->id,
+                'last_saved_by' => $user->id,
+                'source_pos_session_id' => $session->id,
+                'snapshot_totals' => ['grand_total' => 50000],
+            ]);
+            PosTransaction::whereKey($yesterdayCreated->id)->update([
+                'created_at' => Carbon::create(2026, 3, 11, 16, 30, 0),
+                'updated_at' => Carbon::create(2026, 3, 12, 9, 15, 0),
+            ]);
+
+            $todayCreated = PosTransaction::create([
+                'setting_id' => $setting->id,
+                'code' => 'DOC-TXN-TODAY',
+                'status' => PosTransaction::STATUS_DRAFT,
+                'created_by' => $user->id,
+                'owner_user_id' => $user->id,
+                'last_saved_by' => $user->id,
+                'source_pos_session_id' => $session->id,
+                'snapshot_totals' => ['grand_total' => 25000],
+            ]);
+            PosTransaction::whereKey($todayCreated->id)->update([
+                'created_at' => Carbon::create(2026, 3, 12, 8, 0, 0),
+                'updated_at' => Carbon::create(2026, 3, 12, 8, 5, 0),
+            ]);
+
+            $this->actingAsInSetting($user, $setting);
+
+            // date_mode=today excludes yesterday-created (even though updated today) and ignores stale bounds
+            $todayRes = $this->getJson(route('pos.transactions.data', [
+                'date_mode' => 'today',
+                'date_from' => '2026-03-01',
+                'date_to' => '2026-03-10',
+            ]));
+            $todayRes->assertOk()
+                ->assertJsonPath('meta.date_mode', 'today');
+            $todayIds = collect($todayRes->json('data'))->pluck('id')->all();
+            $this->assertContains($todayCreated->id, $todayIds);
+            $this->assertNotContains($yesterdayCreated->id, $todayIds);
+
+            // date_mode=all ignores stale bounds and exposes accurate created_at + updated_at
+            $allRes = $this->getJson(route('pos.transactions.data', [
+                'date_mode' => 'all',
+                'date_from' => '2026-03-12',
+                'date_to' => '2026-03-12',
+            ]));
+            $allRes->assertOk()
+                ->assertJsonPath('meta.date_mode', 'all');
+            $allRows = collect($allRes->json('data'));
+            $this->assertContains($todayCreated->id, $allRows->pluck('id')->all());
+            $this->assertContains($yesterdayCreated->id, $allRows->pluck('id')->all());
+
+            $yesterdayRow = $allRows->firstWhere('id', $yesterdayCreated->id);
+            $this->assertSame(
+                Carbon::create(2026, 3, 11, 16, 30, 0)->toIso8601String(),
+                $yesterdayRow['created_at']
+            );
+            $this->assertSame(
+                Carbon::create(2026, 3, 12, 9, 15, 0)->toIso8601String(),
+                $yesterdayRow['updated_at']
+            );
+
+            // Explicit today range preserves range mode
+            $explicitTodayRes = $this->getJson(route('pos.transactions.data', [
+                'date_mode' => 'range',
+                'date_from' => '2026-03-12',
+                'date_to' => '2026-03-12',
+            ]));
+            $explicitTodayRes->assertOk()
+                ->assertJsonPath('meta.date_mode', 'range');
+            $explicitIds = collect($explicitTodayRes->json('data'))->pluck('id')->all();
+            $this->assertContains($todayCreated->id, $explicitIds);
+            $this->assertNotContains($yesterdayCreated->id, $explicitIds);
+        } finally {
+            Carbon::setTestNow();
+        }
+    }
+
+    public function test_transaction_list_page_bootstrap_distinguishes_today_all_and_explicit_range(): void
+    {
+        Carbon::setTestNow(Carbon::create(2026, 3, 12, 10, 0, 0));
+
+        try {
+            $setting = $this->createSetting('BIZ POS TXN LIST BOOTSTRAP');
+            $user = $this->createUserForSetting($setting, 'POS TXN LIST BOOTSTRAP USER', [
+                'pos.access',
+                'pos.transactions.view',
+            ]);
+            $this->actingAsInSetting($user, $setting);
+
+            // Bare visit => today, range disabled
+            $this->get(route('pos.transactions.index'))
+                ->assertOk()
+                ->assertViewHas('listBootstrap', function (array $bootstrap) {
+                    return $bootstrap['criteria']['date_mode'] === 'today'
+                        && $bootstrap['criteria']['date_range_enabled'] === false;
+                });
+
+            // Whitespace-only keyword (including Unicode NBSP / ideographic space) => still today
+            foreach (['   ', "\u{00A0}", "\u{00A0}\u{3000} "] as $ws) {
+                $this->get(route('pos.transactions.index', ['q' => $ws]))
+                    ->assertOk()
+                    ->assertViewHas('listBootstrap', function (array $bootstrap) {
+                        return $bootstrap['criteria']['date_mode'] === 'today'
+                            && $bootstrap['criteria']['q'] === ''
+                            && $bootstrap['criteria']['date_range_enabled'] === false;
+                    });
+            }
+
+            // Status filter without explicit range => all dates
+            $this->get(route('pos.transactions.index', ['status' => ['DRAFT']]))
+                ->assertOk()
+                ->assertViewHas('listBootstrap', function (array $bootstrap) {
+                    return $bootstrap['criteria']['date_mode'] === 'all'
+                        && $bootstrap['criteria']['status'] === ['DRAFT']
+                        && $bootstrap['criteria']['date_range_enabled'] === false;
+                });
+
+            // Status filter with explicit today range => range remains restrictive
+            $this->get(route('pos.transactions.index', [
+                'status' => ['DRAFT'],
+                'date_mode' => 'range',
+                'date_from' => '2026-03-12',
+                'date_to' => '2026-03-12',
+            ]))
+                ->assertOk()
+                ->assertViewHas('listBootstrap', function (array $bootstrap) {
+                    return $bootstrap['criteria']['date_mode'] === 'range'
+                        && $bootstrap['criteria']['status'] === ['DRAFT']
+                        && $bootstrap['criteria']['date_range_enabled'] === true
+                        && $bootstrap['criteria']['date_from'] === '2026-03-12'
+                        && $bootstrap['criteria']['date_to'] === '2026-03-12';
+                });
+
+            // Historical search without explicit range => all
+            $this->get(route('pos.transactions.index', ['q' => 'drill']))
+                ->assertOk()
+                ->assertViewHas('listBootstrap', function (array $bootstrap) {
+                    return $bootstrap['criteria']['date_mode'] === 'all'
+                        && $bootstrap['criteria']['q'] === 'drill'
+                        && $bootstrap['criteria']['date_range_enabled'] === false;
+                });
+
+            // Explicit today range => range enabled
+            $this->get(route('pos.transactions.index', [
+                'date_mode' => 'range',
+                'date_from' => '2026-03-12',
+                'date_to' => '2026-03-12',
+            ]))
+                ->assertOk()
+                ->assertViewHas('listBootstrap', function (array $bootstrap) {
+                    return $bootstrap['criteria']['date_mode'] === 'range'
+                        && $bootstrap['criteria']['date_range_enabled'] === true
+                        && $bootstrap['criteria']['date_from'] === '2026-03-12'
+                        && $bootstrap['criteria']['date_to'] === '2026-03-12'
+                        && $bootstrap['bootstrap_error'] === null;
+                });
+
+            // Open-ended end-only range preserves empty start bound
+            $this->get(route('pos.transactions.index', [
+                'date_mode' => 'range',
+                'date_to' => '2026-03-01',
+            ]))
+                ->assertOk()
+                ->assertViewHas('listBootstrap', function (array $bootstrap) {
+                    return $bootstrap['criteria']['date_mode'] === 'range'
+                        && $bootstrap['criteria']['date_range_enabled'] === true
+                        && $bootstrap['criteria']['date_from'] === null
+                        && $bootstrap['criteria']['date_to'] === '2026-03-01'
+                        && $bootstrap['default_date_from'] === ''
+                        && $bootstrap['default_date_to'] === '2026-03-01'
+                        && $bootstrap['bootstrap_error'] === null;
+                });
+        } finally {
+            Carbon::setTestNow();
+        }
+    }
+
+    public function test_transaction_list_page_bootstrap_rejects_malformed_url_criteria_and_enforces_255_char_identity_limit(): void
+    {
+        $setting = $this->createSetting('BIZ POS TXN LIST URL VALID');
+        $user = $this->createUserForSetting($setting, 'POS TXN LIST URL VALID USER', [
+            'pos.access',
+            'pos.transactions.view',
+        ]);
+        $this->actingAsInSetting($user, $setting);
+
+        // Scalar product_ids=7 must report bootstrap_error instead of silently dropping product filter
+        $this->get(route('pos.transactions.index', ['product_ids' => '7']))
+            ->assertOk()
+            ->assertViewHas('listBootstrap', fn (array $b) => $b['bootstrap_error'] !== null);
+
+        // Float product_ids[]=42.9 must report bootstrap_error instead of coercing to 42
+        $this->get(route('pos.transactions.index', ['product_ids' => ['42.9']]))
+            ->assertOk()
+            ->assertViewHas('listBootstrap', fn (array $b) => $b['bootstrap_error'] !== null);
+
+        // Invalid status enum must report bootstrap_error
+        $this->get(route('pos.transactions.index', ['status' => ['INVALID_STATUS']]))
+            ->assertOk()
+            ->assertViewHas('listBootstrap', fn (array $b) => $b['bootstrap_error'] !== null);
+
+        // 255-char valid serial is preserved without truncation
+        $serial255 = 'SN-' . str_repeat('A', 252);
+        $this->get(route('pos.transactions.index', ['identity' => $serial255]))
+            ->assertOk()
+            ->assertViewHas('listBootstrap', function (array $b) use ($serial255) {
+                return $b['bootstrap_error'] === null
+                    && $b['criteria']['identity'] === $serial255
+                    && $b['criteria']['date_mode'] === 'all';
+            });
+
+        // 256-char identity reports bootstrap_error instead of truncating
+        $serial256 = 'SN-' . str_repeat('A', 253);
+        $this->get(route('pos.transactions.index', ['identity' => $serial256]))
+            ->assertOk()
+            ->assertViewHas('listBootstrap', fn (array $b) => $b['bootstrap_error'] !== null);
+
+        // Invalid per_page values are rejected on both page bootstrap and data endpoint
+        foreach (['0', '15', '200', 'abc'] as $invalidPerPage) {
+            $this->get(route('pos.transactions.index', ['per_page' => $invalidPerPage]))
+                ->assertOk()
+                ->assertViewHas('listBootstrap', fn (array $b) => $b['bootstrap_error'] !== null);
+
+            $this->getJson(route('pos.transactions.data', ['per_page' => $invalidPerPage]))
+                ->assertStatus(422)
+                ->assertJsonValidationErrors(['per_page']);
+        }
+    }
+
+    public function test_transaction_list_pagination_supports_per_page_navigation_out_of_range_and_url_restoration(): void
+    {
+        $setting = $this->createSetting('BIZ POS TXN PAGINATION');
+        [$terminal] = $this->createTerminalWithLocation($setting);
+        $user = $this->createUserForSetting($setting, 'POS TXN PAGINATION USER', [
+            'pos.access',
+            'pos.transactions.view',
+        ]);
+        $session = $this->openSession($setting, $terminal, $user);
+
+        for ($i = 1; $i <= 25; $i++) {
+            PosTransaction::create([
+                'setting_id' => $setting->id,
+                'code' => sprintf('DOC-PAG-%03d', $i),
+                'status' => PosTransaction::STATUS_COMPLETED,
+                'created_by' => $user->id,
+                'owner_user_id' => $user->id,
+                'last_saved_by' => $user->id,
+                'source_pos_session_id' => $session->id,
+                'snapshot_totals' => ['grand_total' => 10000 * $i],
+            ]);
+        }
+
+        $this->actingAsInSetting($user, $setting);
+
+        // Default per_page is 20
+        $defaultRes = $this->getJson(route('pos.transactions.data', ['date_mode' => 'all']));
+        $defaultRes->assertOk()
+            ->assertJsonPath('pagination.per_page', 20)
+            ->assertJsonPath('pagination.current_page', 1)
+            ->assertJsonPath('pagination.last_page', 2)
+            ->assertJsonPath('pagination.total', 25)
+            ->assertJsonCount(20, 'data');
+
+        // per_page=10 across pages 1, 2, 3
+        $page2Res = $this->getJson(route('pos.transactions.data', ['date_mode' => 'all', 'per_page' => 10, 'page' => 2]));
+        $page2Res->assertOk()
+            ->assertJsonPath('pagination.per_page', 10)
+            ->assertJsonPath('pagination.current_page', 2)
+            ->assertJsonPath('pagination.last_page', 3)
+            ->assertJsonPath('pagination.total', 25)
+            ->assertJsonCount(10, 'data');
+
+        $page3Res = $this->getJson(route('pos.transactions.data', ['date_mode' => 'all', 'per_page' => 10, 'page' => 3]));
+        $page3Res->assertOk()
+            ->assertJsonPath('pagination.current_page', 3)
+            ->assertJsonCount(5, 'data');
+
+        // Out-of-range page returns empty data with accurate last_page and total
+        $outOfRangeRes = $this->getJson(route('pos.transactions.data', ['date_mode' => 'all', 'per_page' => 10, 'page' => 9]));
+        $outOfRangeRes->assertOk()
+            ->assertJsonPath('pagination.current_page', 9)
+            ->assertJsonPath('pagination.last_page', 3)
+            ->assertJsonPath('pagination.total', 25)
+            ->assertJsonCount(0, 'data');
+
+        // per_page=50 and per_page=100 are accepted
+        $this->getJson(route('pos.transactions.data', ['date_mode' => 'all', 'per_page' => 50]))
+            ->assertOk()
+            ->assertJsonPath('pagination.per_page', 50)
+            ->assertJsonPath('pagination.last_page', 1)
+            ->assertJsonCount(25, 'data');
+
+        $this->getJson(route('pos.transactions.data', ['date_mode' => 'all', 'per_page' => 100]))
+            ->assertOk()
+            ->assertJsonPath('pagination.per_page', 100);
+
+        // URL bootstrap restores page and per_page together with criteria
+        $this->get(route('pos.transactions.index', [
+            'q' => 'DOC-PAG',
+            'date_mode' => 'all',
+            'page' => 2,
+            'per_page' => 10,
+        ]))
+            ->assertOk()
+            ->assertViewHas('listBootstrap', function (array $b) {
+                return $b['bootstrap_error'] === null
+                    && $b['page'] === 2
+                    && $b['per_page'] === 10
+                    && $b['criteria']['q'] === 'DOC-PAG'
+                    && $b['criteria']['date_mode'] === 'all';
+            });
+
+        // Detail return preserves page and per_page in safe return_to
+        $txn = PosTransaction::query()->where('setting_id', $setting->id)->firstOrFail();
+        $returnUrl = '/pos/transactions?q=DOC-PAG&date_mode=all&page=2&per_page=10';
+        $this->get(route('pos.transactions.show', ['transaction' => $txn->id, 'return_to' => $returnUrl]))
+            ->assertOk()
+            ->assertViewHas('backUrl', $returnUrl);
     }
 }

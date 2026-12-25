@@ -265,6 +265,7 @@ Route::group(['middleware' => ['auth', 'role.setting', 'pos.enabled', 'can:pos.t
 Route::group(['middleware' => ['auth', 'role.setting', 'pos.enabled', 'pos.transactions.enabled', 'can:pos.access', 'can:pos.transactions.view']], function () {
     Route::get('/pos/transactions', [PosTransactionController::class, 'index'])->name('pos.transactions.index');
     Route::get('/pos/transactions/data', [PosTransactionController::class, 'data'])->name('pos.transactions.data');
+    Route::get('/pos/transactions/filter-options', [PosTransactionController::class, 'filterOptions'])->name('pos.transactions.filter-options');
     Route::get('/pos/transactions/{transaction}', [PosTransactionController::class, 'show'])->name('pos.transactions.show');
     Route::get('/pos/transactions/{transaction}/receipt', [PosTransactionController::class, 'receipt'])->name('pos.transactions.receipt');
     Route::post('/pos/transactions/{transaction}/cancel', [PosTransactionController::class, 'cancel'])->name('pos.transactions.cancel');

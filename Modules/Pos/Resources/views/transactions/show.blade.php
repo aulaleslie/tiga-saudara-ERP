@@ -5,7 +5,7 @@
 @section('breadcrumb')
     <ol class="breadcrumb border-0 m-0">
         <li class="breadcrumb-item"><a href="{{ route('home') }}">Beranda</a></li>
-        <li class="breadcrumb-item"><a href="{{ route('pos.transactions.index') }}">Transaksi POS</a></li>
+        <li class="breadcrumb-item"><a href="{{ $backUrl ?? route('pos.transactions.index') }}">Transaksi POS</a></li>
         <li class="breadcrumb-item active">{{ $transaction->code }}</li>
     </ol>
 @endsection
@@ -26,7 +26,7 @@
                     <small class="text-muted">Status: {{ $transaction->status_label }}</small>
                 </div>
                 <div class="d-flex gap-2">
-                    <a href="{{ route('pos.transactions.index') }}" class="btn btn-sm btn-outline-secondary">Kembali</a>
+                    <a href="{{ $backUrl ?? route('pos.transactions.index') }}" class="btn btn-sm btn-outline-secondary">Kembali</a>
                     @if(auth()->user()->can('pos.receipts.reprint'))
                         <button id="btn-reprint-transaction" type="button" class="btn btn-sm btn-outline-primary">Cetak Ulang</button>
                     @endif

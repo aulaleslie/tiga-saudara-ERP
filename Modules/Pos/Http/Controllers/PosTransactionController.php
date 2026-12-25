@@ -21,6 +21,8 @@ use Modules\Pos\Services\Exceptions\PosTransactionConflictException;
 use Modules\Pos\Services\Exceptions\PosTransactionValidationException;
 use Modules\Pos\Services\PosCartService;
 use Modules\Pos\Services\PosReceiptService;
+use Modules\Pos\Services\PosTransactionFilterOptionService;
+use Modules\Pos\Services\PosTransactionListRequestNormalizer;
 use Modules\Pos\Services\PosTransactionService;
 use Modules\Setting\Entities\Setting;
 
@@ -28,7 +30,9 @@ class PosTransactionController extends Controller
 {
     public function __construct(
         private readonly PosTransactionService $transactionService,
-        private readonly PosCartService $cartService
+        private readonly PosCartService $cartService,
+        private readonly PosTransactionListRequestNormalizer $listRequestNormalizer,
+        private readonly PosTransactionFilterOptionService $filterOptionService
     ) {}
 
     /**
@@ -151,12 +155,25 @@ class PosTransactionController extends Controller
             'Fitur transaksi POS belum diaktifkan untuk bisnis ini.'
         );
 
-        $today = now()->toDateString();
+        $bootstrap = $this->listRequestNormalizer->normalizePageBootstrap($request);
+        $criteria = $bootstrap['criteria'];
+        $bootstrap['selected_labels'] = [
+            'customer' => $criteria['customer_ids'] !== []
+                ? $this->filterOptionService->lookup($settingId, 'customer', '', $criteria['customer_ids'])['selected']
+                : [],
+            'product' => $criteria['product_ids'] !== []
+                ? $this->filterOptionService->lookup($settingId, 'product', '', $criteria['product_ids'])['selected']
+                : [],
+            'category' => $criteria['category_ids'] !== []
+                ? $this->filterOptionService->lookup($settingId, 'category', '', $criteria['category_ids'])['selected']
+                : [],
+        ];
 
         return view('pos::transactions.index', [
             'settingId' => $settingId,
-            'defaultDateFrom' => $this->dateQueryValueOrDefault($request, 'date_from', $today),
-            'defaultDateTo' => $this->dateQueryValueOrDefault($request, 'date_to', $today),
+            'defaultDateFrom' => $bootstrap['default_date_from'],
+            'defaultDateTo' => $bootstrap['default_date_to'],
+            'listBootstrap' => $bootstrap,
         ]);
     }
 
@@ -171,43 +188,24 @@ class PosTransactionController extends Controller
             if ($guardResponse = $this->transactionsDisabledResponse($request, $settingId)) {
                 return $guardResponse;
             }
-            $validator = Validator::make($request->query(), [
-                'status' => ['nullable', 'array'],
-                'status.*' => ['string'],
-                'owner_user_id' => ['nullable', 'integer', 'min:1'],
-                'q' => ['nullable', 'string'],
-                'per_page' => ['nullable', 'integer', 'min:1', 'max:100'],
-                'date_from' => ['nullable', 'date_format:Y-m-d'],
-                'date_to' => ['nullable', 'date_format:Y-m-d'],
-            ]);
 
-            if ($validator->fails()) {
-                return response()->json([
-                    'message' => 'Parameter filter transaksi tidak valid.',
-                    'errors' => $validator->errors(),
-                ], 422);
+            $normalized = $this->listRequestNormalizer->normalizeDataRequest($request);
+            if (! $normalized['ok']) {
+                $payload = [
+                    'message' => $normalized['message'] ?? 'Parameter filter transaksi tidak valid.',
+                ];
+                if (! empty($normalized['code'])) {
+                    $payload['code'] = $normalized['code'];
+                }
+                if (! empty($normalized['errors'])) {
+                    $payload['errors'] = $normalized['errors'];
+                }
+
+                return response()->json($payload, (int) ($normalized['status'] ?? 422));
             }
 
-            $validated = $validator->validated();
-            $dateFrom = $validated['date_from'] ?? null;
-            $dateTo = $validated['date_to'] ?? null;
-
-            if ($dateFrom !== null && $dateTo !== null && $dateFrom > $dateTo) {
-                return response()->json([
-                    'code' => 'INVALID_DATE_RANGE',
-                    'message' => 'Rentang tanggal tidak valid: date_from harus sebelum atau sama dengan date_to.',
-                ], 422);
-            }
-
-            $filters = [
-                'status' => $validated['status'] ?? [],
-                'owner_user_id' => $validated['owner_user_id'] ?? null,
-                'q' => $validated['q'] ?? null,
-                'date_from' => $dateFrom,
-                'date_to' => $dateTo,
-            ];
-
-            $perPage = (int) ($validated['per_page'] ?? 20);
+            $filters = $normalized['filters'];
+            $perPage = (int) $normalized['per_page'];
             $paginator = $this->transactionService->list($settingId, $filters, $perPage);
             $approvalMap = $this->transactionCancelApprovalMap(
                 collect($paginator->items())->pluck('id')->map(fn ($id) => (int) $id)->all(),
@@ -227,12 +225,54 @@ class PosTransactionController extends Controller
                     'per_page' => $paginator->perPage(),
                     'total' => $paginator->total(),
                 ],
+                'meta' => [
+                    'date_mode' => $filters['date_mode'],
+                    'date_from' => $filters['date_from'],
+                    'date_to' => $filters['date_to'],
+                    'today' => now()->toDateString(),
+                ],
             ]);
         } catch (\Exception $e) {
             return response()->json([
                 'message' => 'Gagal memuat daftar transaksi.',
             ], 500);
         }
+    }
+
+    /**
+     * GET /pos/transactions/filter-options
+     * Search historical filter options (customer, product, category) scoped to current business.
+     */
+    public function filterOptions(Request $request): JsonResponse
+    {
+        $settingId = $this->currentSettingId();
+        if ($guardResponse = $this->transactionsDisabledResponse($request, $settingId)) {
+            return $guardResponse;
+        }
+
+        $validator = Validator::make($request->query(), [
+            'type' => ['required', 'string', 'in:customer,product,category'],
+            'q' => ['nullable', 'string', 'max:200'],
+            'selected_ids' => ['nullable', 'array', 'max:100'],
+            'selected_ids.*' => ['integer', 'min:1'],
+        ]);
+
+        if ($validator->fails()) {
+            return response()->json([
+                'message' => 'Parameter pencarian opsi filter tidak valid.',
+                'errors' => $validator->errors(),
+            ], 422);
+        }
+
+        $validated = $validator->validated();
+        $result = $this->filterOptionService->lookup(
+            $settingId,
+            (string) $validated['type'],
+            (string) ($validated['q'] ?? ''),
+            array_map('intval', $validated['selected_ids'] ?? [])
+        );
+
+        return response()->json($result);
     }
 
     /**
@@ -263,6 +303,7 @@ class PosTransactionController extends Controller
             'cancelApproval' => $this->serializeCancelApproval(
                 $this->transactionCancelApprovalMap([$transaction->id], (int) $request->user()->id)->get((int) $transaction->id)
             ),
+            'backUrl' => $this->resolveSafeListReturnUrl($request),
         ]);
     }
 
@@ -600,6 +641,36 @@ class PosTransactionController extends Controller
             ->value('pos_transactions_enabled');
     }
 
+    private function resolveSafeListReturnUrl(Request $request): string
+    {
+        $fallback = route('pos.transactions.index');
+        $returnTo = $request->query('return_to');
+
+        if (! is_string($returnTo)) {
+            return $fallback;
+        }
+
+        $returnTo = trim($returnTo);
+        if ($returnTo === '' || str_starts_with($returnTo, '//') || preg_match('/[\r\n]/', $returnTo) === 1) {
+            return $fallback;
+        }
+
+        $parsed = parse_url($returnTo);
+        if (! is_array($parsed) || isset($parsed['scheme']) || isset($parsed['host'])) {
+            return $fallback;
+        }
+
+        $path = (string) ($parsed['path'] ?? '');
+        $indexPath = (string) (parse_url($fallback, PHP_URL_PATH) ?: '/pos/transactions');
+        if ($path !== $indexPath) {
+            return $fallback;
+        }
+
+        $query = isset($parsed['query']) && $parsed['query'] !== '' ? '?' . $parsed['query'] : '';
+
+        return $indexPath . $query;
+    }
+
     private function dateQueryValueOrDefault(Request $request, string $key, string $default): string
     {
         $value = $request->query($key);
@@ -669,6 +740,7 @@ class PosTransactionController extends Controller
             'note' => $note,
             'note_excerpt' => $note !== null ? Str::limit($note, 80) : null,
             'owner_user_id' => (int) $transaction->owner_user_id,
+            'created_at' => $transaction->created_at?->toIso8601String(),
             'updated_at' => $transaction->updated_at?->toIso8601String(),
             'snapshot_totals' => $transaction->snapshot_totals,
             'owner' => $transaction->owner ? [
