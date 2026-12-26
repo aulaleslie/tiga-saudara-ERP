@@ -49,25 +49,50 @@ class SplitPosCheckoutPostingAdapter implements PosCheckoutPostingAdapter
 
         // Determine payment allocation strategy: multi-payment ownership-priority or simple proportional
         $isMultiPayment = (bool) ($payment['is_multi_payment'] ?? false);
+        $expectedGrandMinor = $this->toMinor($checkoutGrandTotal);
+        $expectedPaidMinor = $isDebt ? $this->toMinor($downPaymentAmount) : $expectedGrandMinor;
 
-        // Extract original (reordered) payment array for slicing
+        // Extract original (reordered) payment array for slicing, preserving original index
         $reorderedPayments = [];
-        if ($isMultiPayment && $this->ownershipAllocationService) {
+        $allOriginalPayments = [];
+        if ($isMultiPayment) {
             // Need to reorder payments the same way allocation service does (non-cash first, then cash)
-            $allPayments = $payment['payments'] ?? [];
+            $allOriginalPayments = array_values(is_array($payment['payments'] ?? null) ? $payment['payments'] : []);
             $nonCash = [];
             $cash = [];
-            foreach ($allPayments as $p) {
+            foreach ($allOriginalPayments as $originalIndex => $p) {
+                $entry = $p;
+                $entry['_original_payment_index'] = $originalIndex;
                 if ((bool) ($p['is_cash'] ?? false)) {
-                    $cash[] = $p;
+                    $cash[] = $entry;
                 } else {
-                    $nonCash[] = $p;
+                    $nonCash[] = $entry;
                 }
             }
             $reorderedPayments = array_merge($nonCash, $cash);
         }
 
-        if ($isMultiPayment && $this->ownershipAllocationService) {
+        $paymentSlices = [];
+        $paymentAllocations = [];
+        $authoritativePaymentAllocations = [];
+
+        foreach ($groups as $group) {
+            $groupKey = (string) ($group['split_key'] ?? '');
+            $paymentAllocations[$groupKey] = 0.0;
+            $paymentSlices[$groupKey] = [];
+        }
+
+        if ($isMultiPayment && $expectedPaidMinor <= 0) {
+            // Legitimate zero-payment multi-payment checkout (e.g., zero DP debt or zero-total cart):
+            // every owner group explicitly receives an empty slice and zero allocation.
+        } elseif ($isMultiPayment && $this->ownershipAllocationService) {
+            if ($reorderedPayments === []) {
+                throw new PosCheckoutPostingException(
+                    'POSTING_RECONCILIATION_MISMATCH',
+                    'Multi-payment checkout requires payment entries to satisfy positive settlement.'
+                );
+            }
+
             $allocationGroups = array_map(fn (array $g) => [
                 'split_key' => (string) ($g['split_key'] ?? ''),
                 'source_setting_id' => (int) ($g['source_setting_id'] ?? 0),
@@ -82,7 +107,7 @@ class SplitPosCheckoutPostingAdapter implements PosCheckoutPostingAdapter
                     ], $groups),
                     $downPaymentAmount
                 );
-                
+
                 foreach ($allocationGroups as &$ag) {
                     $ag['grand_total_minor'] = $this->toMinor((float) ($debtProportions[$ag['split_key']] ?? 0));
                 }
@@ -100,19 +125,57 @@ class SplitPosCheckoutPostingAdapter implements PosCheckoutPostingAdapter
                 'terminal_setting_id' => (int) ($context['setting_id'] ?? 0),
             ]);
 
-            // Extract per-group payment slices
-            $paymentSlices = $this->slicePaymentsPerGroup($allocationResult['allocations'] ?? [], $reorderedPayments);
+            $rawAllocations = is_array($allocationResult['allocations'] ?? null) ? $allocationResult['allocations'] : [];
 
-            // Convert allocations to flat map for paid_total calculation
-            $paymentAllocations = [];
-            foreach ($groups as $group) {
-                $paymentAllocations[(string) ($group['split_key'] ?? '')] = 0.0;
+            // Extract per-group payment slices, explicitly ensuring every group has an entry (possibly empty)
+            $computedSlices = $this->slicePaymentsPerGroup($rawAllocations, $reorderedPayments);
+            foreach ($computedSlices as $sliceKey => $entries) {
+                $paymentSlices[$sliceKey] = $entries;
             }
-            foreach ($allocationResult['allocations'] ?? [] as $allocation) {
+
+            // Convert allocations to flat map for paid_total calculation and authoritative persistence
+            $plannedByOriginalIndex = [];
+            $authoritativeMap = [];
+            foreach ($rawAllocations as $allocation) {
                 $splitKey = (string) ($allocation['split_key'] ?? '');
+                $reorderedIndex = (int) ($allocation['payment_index'] ?? -1);
                 $amountMinor = (int) ($allocation['allocated_amount_minor_units'] ?? 0);
-                $paymentAllocations[$splitKey] = ($paymentAllocations[$splitKey] ?? 0) + $this->fromMinor($amountMinor);
+                if ($amountMinor <= 0) {
+                    continue;
+                }
+
+                $originalPayment = $reorderedPayments[$reorderedIndex] ?? null;
+                if (! is_array($originalPayment)) {
+                    throw new PosCheckoutPostingException(
+                        'POSTING_RECONCILIATION_MISMATCH',
+                        'Split payment allocation referenced an unknown payment entry.'
+                    );
+                }
+
+                $originalIndex = (int) ($originalPayment['_original_payment_index'] ?? $reorderedIndex);
+                $paymentAllocations[$splitKey] = $this->fromMinor(
+                    $this->toMinor((float) ($paymentAllocations[$splitKey] ?? 0.0)) + $amountMinor
+                );
+                $plannedByOriginalIndex[$originalIndex] = ($plannedByOriginalIndex[$originalIndex] ?? 0) + $amountMinor;
+                $authoritativeMap[$originalIndex][$splitKey] = ($authoritativeMap[$originalIndex][$splitKey] ?? 0) + $amountMinor;
             }
+
+            foreach ($authoritativeMap as $originalIndex => $groupMap) {
+                foreach ($groupMap as $splitKey => $allocatedMinor) {
+                    $authoritativePaymentAllocations[] = [
+                        'payment_index' => (int) $originalIndex,
+                        'split_key' => (string) $splitKey,
+                        'allocated_amount_minor_units' => (int) $allocatedMinor,
+                    ];
+                }
+            }
+
+            $this->assertPerEntryAllocationConservation($reorderedPayments, $plannedByOriginalIndex, $expectedPaidMinor);
+        } elseif ($isMultiPayment) {
+            throw new PosCheckoutPostingException(
+                'POSTING_RECONCILIATION_MISMATCH',
+                'Multi-payment split allocation service is unavailable.'
+            );
         } else {
             // Legacy single-payment: use simple proportional allocation
             $paymentAllocations = $this->paymentSplitService->allocate(
@@ -122,7 +185,6 @@ class SplitPosCheckoutPostingAdapter implements PosCheckoutPostingAdapter
                 ], $groups),
                 $isDebt ? $downPaymentAmount : $checkoutGrandTotal
             );
-            $paymentSlices = [];
         }
 
         // Pre-resolve and acquire sequence locks canonically across all split groups to avoid deadlocks
@@ -191,19 +253,37 @@ class SplitPosCheckoutPostingAdapter implements PosCheckoutPostingAdapter
             $groupContext['allocations'] = is_array($group['allocations'] ?? null) ? $group['allocations'] : [];
 
             // Unconditionally override the amount_paid to the allocated slice
+            $plannedGroupPaidMinor = $this->toMinor((float) ($paymentAllocations[$splitKey] ?? 0.0));
             $groupPayment = is_array($context['payment']) ? $context['payment'] : [];
-            $groupPayment['amount_paid'] = $paymentAllocations[$splitKey] ?? 0.0;
+            $groupPayment['amount_paid'] = $this->fromMinor($plannedGroupPaidMinor);
 
-            // Task 3.2 & 3.3: Inject per-group payment slices into groupContext for multi-payment
-            if ($isMultiPayment && isset($paymentSlices[$splitKey])) {
-                $groupPayment['payments'] = $paymentSlices[$splitKey];
+            // Always replace inherited multi-payment lists with the group's explicit slice (or empty array)
+            if ($isMultiPayment) {
+                $groupSlice = $paymentSlices[$splitKey] ?? [];
+                $sliceSumMinor = array_sum(array_map(
+                    static fn (array $sliceEntry): int => (int) ($sliceEntry['amount_minor_units'] ?? 0),
+                    $groupSlice
+                ));
+
+                if ($sliceSumMinor !== $plannedGroupPaidMinor) {
+                    throw new PosCheckoutPostingException(
+                        'POSTING_RECONCILIATION_MISMATCH',
+                        "Planned payment slice for split group {$splitKey} does not match its allocated settlement."
+                    );
+                }
+
+                $groupPayment['payments'] = $groupSlice;
                 $groupPayment['is_multi_payment'] = true;
-                // Use first payment's method and reference for backward compatibility
-                if (isset($paymentSlices[$splitKey][0])) {
-                    $firstPayment = $paymentSlices[$splitKey][0];
+
+                if (isset($groupSlice[0])) {
+                    $firstPayment = $groupSlice[0];
                     $groupPayment['payment_method_id'] = (int) ($firstPayment['payment_method_id'] ?? 0);
                     $groupPayment['reference'] = $firstPayment['reference'] ?? null;
                     $groupPayment['is_cash'] = (bool) ($firstPayment['is_cash'] ?? false);
+                } else {
+                    $groupPayment['payment_method_id'] = null;
+                    $groupPayment['reference'] = null;
+                    $groupPayment['is_cash'] = false;
                 }
             }
             $groupContext['payment'] = $groupPayment;
@@ -278,13 +358,20 @@ class SplitPosCheckoutPostingAdapter implements PosCheckoutPostingAdapter
             );
         }
 
-        $expectedPaidMinor = $isDebt ? $this->toMinor($downPaymentAmount) : $expectedGrandMinor;
         if ($allocatedPaidMinor !== $expectedPaidMinor) {
             throw new PosCheckoutPostingException(
                 'POSTING_RECONCILIATION_MISMATCH',
                 'Split payment allocation does not reconcile with checkout total paid amount.'
             );
         }
+
+        $this->assertPostedSalePaymentsConserveAllocations(
+            splitGroups: $splitGroups,
+            paymentAllocations: $paymentAllocations,
+            paymentSlices: $paymentSlices,
+            isMultiPayment: $isMultiPayment,
+            expectedTotalPaidMinor: $expectedPaidMinor
+        );
 
         $firstGroup = $splitGroups[0];
 
@@ -301,6 +388,7 @@ class SplitPosCheckoutPostingAdapter implements PosCheckoutPostingAdapter
             'split_groups' => $splitGroups,
             'sales' => $sales,
             'sale_payments' => $salePayments,
+            'payment_allocations' => $authoritativePaymentAllocations,
             'split_summary' => [
                 'group_count' => count($splitGroups),
                 'groups' => $splitGroups,
@@ -461,6 +549,162 @@ class SplitPosCheckoutPostingAdapter implements PosCheckoutPostingAdapter
         }
 
         return $slices;
+    }
+
+    /**
+     * Verify each checkout payment entry's allocated total matches its applied minor units (after cash change).
+     *
+     * @param  array<int, array<string, mixed>>  $reorderedPayments
+     * @param  array<int, int>  $plannedByOriginalIndex
+     */
+    private function assertPerEntryAllocationConservation(
+        array $reorderedPayments,
+        array $plannedByOriginalIndex,
+        int $expectedPaidMinor
+    ): void {
+        $totalProvidedMinor = 0;
+        foreach ($reorderedPayments as $entry) {
+            $totalProvidedMinor += (int) ($entry['amount_minor_units'] ?? 0);
+        }
+
+        $overpaymentMinor = max(0, $totalProvidedMinor - $expectedPaidMinor);
+        $expectedByOriginalIndex = [];
+
+        foreach ($reorderedPayments as $idx => $entry) {
+            $originalIndex = (int) ($entry['_original_payment_index'] ?? $idx);
+            $amountMinor = (int) ($entry['amount_minor_units'] ?? 0);
+            if ($overpaymentMinor > 0 && (bool) ($entry['is_cash'] ?? false)) {
+                $reduction = min($amountMinor, $overpaymentMinor);
+                $amountMinor -= $reduction;
+                $overpaymentMinor -= $reduction;
+            }
+            $expectedByOriginalIndex[$originalIndex] = ($expectedByOriginalIndex[$originalIndex] ?? 0) + $amountMinor;
+        }
+
+        if ($overpaymentMinor > 0) {
+            throw new PosCheckoutPostingException(
+                'POSTING_RECONCILIATION_MISMATCH',
+                'Checkout payment overpayment could not be conserved by cash entries.'
+            );
+        }
+
+        foreach ($expectedByOriginalIndex as $originalIndex => $expectedEntryMinor) {
+            $actualEntryMinor = (int) ($plannedByOriginalIndex[$originalIndex] ?? 0);
+            if ($actualEntryMinor !== $expectedEntryMinor) {
+                throw new PosCheckoutPostingException(
+                    'POSTING_RECONCILIATION_MISMATCH',
+                    "Payment entry #{$originalIndex} allocation ({$actualEntryMinor}) does not match applied amount ({$expectedEntryMinor})."
+                );
+            }
+        }
+    }
+
+    /**
+     * Verify actual persisted SalePayment rows conserve planned per-owner and per-entry allocations in minor units.
+     *
+     * @param  array<int, array<string, mixed>>  $splitGroups
+     * @param  array<string, float>  $paymentAllocations
+     * @param  array<string, array<int, array<string, mixed>>>  $paymentSlices
+     */
+    private function assertPostedSalePaymentsConserveAllocations(
+        array $splitGroups,
+        array $paymentAllocations,
+        array $paymentSlices,
+        bool $isMultiPayment,
+        int $expectedTotalPaidMinor
+    ): void {
+        $saleIds = array_values(array_filter(array_map(
+            static fn (array $g): int => (int) ($g['sale_id'] ?? 0),
+            $splitGroups
+        )));
+
+        $postedBySaleId = $saleIds === []
+            ? collect()
+            : \Modules\Sale\Entities\SalePayment::query()
+                ->whereIn('sale_id', $saleIds)
+                ->where('status', \Modules\Sale\Entities\SalePayment::STATUS_ACTIVE)
+                ->orderBy('id')
+                ->get()
+                ->groupBy('sale_id');
+
+        $totalActualMinor = 0;
+
+        foreach ($splitGroups as $group) {
+            $splitKey = (string) ($group['split_key'] ?? '');
+            $saleId = (int) ($group['sale_id'] ?? 0);
+            $plannedMinor = $this->toMinor((float) ($paymentAllocations[$splitKey] ?? 0.0));
+
+            /** @var \Illuminate\Support\Collection<int, \Modules\Sale\Entities\SalePayment> $salePayments */
+            $salePayments = $postedBySaleId->get($saleId, collect());
+
+            $actualGroupMinor = 0;
+            foreach ($salePayments as $salePayment) {
+                $actualGroupMinor += $this->toMinor((float) $salePayment->amount);
+            }
+
+            if ($plannedMinor === 0 && $salePayments->isNotEmpty()) {
+                throw new PosCheckoutPostingException(
+                    'POSTING_RECONCILIATION_MISMATCH',
+                    "Zero-allocation split group {$splitKey} (Sale #{$saleId}) unexpectedly created payment records."
+                );
+            }
+
+            if ($actualGroupMinor !== $plannedMinor) {
+                throw new PosCheckoutPostingException(
+                    'POSTING_RECONCILIATION_MISMATCH',
+                    "Posted payments ({$actualGroupMinor}) for split group {$splitKey} (Sale #{$saleId}) do not match planned allocation ({$plannedMinor})."
+                );
+            }
+
+            if ($isMultiPayment) {
+                $plannedSlice = array_values(array_filter(
+                    $paymentSlices[$splitKey] ?? [],
+                    static fn (array $entry): bool => (int) ($entry['amount_minor_units'] ?? 0) > 0
+                ));
+
+                if ($salePayments->count() !== count($plannedSlice)) {
+                    throw new PosCheckoutPostingException(
+                        'POSTING_RECONCILIATION_MISMATCH',
+                        "Posted payment count for split group {$splitKey} (Sale #{$saleId}) does not match planned slice count."
+                    );
+                }
+
+                $plannedSignature = array_map(
+                    static fn (array $entry): string => implode('|', [
+                        (int) ($entry['payment_method_id'] ?? 0),
+                        (int) ($entry['amount_minor_units'] ?? 0),
+                        isset($entry['stage_order']) ? (string) $entry['stage_order'] : '',
+                    ]),
+                    $plannedSlice
+                );
+                $actualSignature = $salePayments->map(
+                    fn (\Modules\Sale\Entities\SalePayment $sp): string => implode('|', [
+                        (int) ($sp->payment_method_id ?? 0),
+                        $this->toMinor((float) $sp->amount),
+                        $sp->stage_order !== null ? (string) $sp->stage_order : '',
+                    ])
+                )->values()->all();
+
+                sort($plannedSignature);
+                sort($actualSignature);
+
+                if ($plannedSignature !== $actualSignature) {
+                    throw new PosCheckoutPostingException(
+                        'POSTING_RECONCILIATION_MISMATCH',
+                        "Posted payment entries for split group {$splitKey} (Sale #{$saleId}) do not match planned slice identities."
+                    );
+                }
+            }
+
+            $totalActualMinor += $actualGroupMinor;
+        }
+
+        if ($totalActualMinor !== $expectedTotalPaidMinor) {
+            throw new PosCheckoutPostingException(
+                'POSTING_RECONCILIATION_MISMATCH',
+                "Total posted split payments ({$totalActualMinor}) do not conserve checkout applied settlement ({$expectedTotalPaidMinor})."
+            );
+        }
     }
 
     private function toMinor(float $value): int

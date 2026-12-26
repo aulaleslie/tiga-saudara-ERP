@@ -196,8 +196,8 @@
                                 <tbody>
                                     @forelse($reachableSales as $sale)
                                         @php
-                                            $salePaid = $sale->salePayments->where('is_invalidated', false)->sum('amount');
-                                            $saleDue = max(0, $sale->total_amount - $salePaid);
+                                            $salePaid = $sale->getEffectivePaidAmount();
+                                            $saleDue = $sale->live_due_amount;
                                         @endphp
                                         <tr>
                                             <td>

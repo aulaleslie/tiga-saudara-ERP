@@ -219,6 +219,40 @@ class GlobalPosPaymentAuthorizationTest extends TestCase
             ->assertStatus(403);
     }
 
+    public function test_detail_excludes_invalidated_payments_and_history_marks_them_invalidated(): void
+    {
+        $viewer = User::factory()->create();
+        $viewer->givePermissionTo(['posPayments.global.access', 'posPayments.global.history']);
+
+        foreach ([['amount' => 25000, 'status' => SalePayment::STATUS_ACTIVE],
+            ['amount' => 1000000, 'status' => SalePayment::STATUS_INVALIDATED]] as $entry) {
+            SalePayment::create(array_merge($entry, [
+                'sale_id' => $this->sale->id,
+                'payment_method_id' => $this->paymentMethod->id,
+                'payment_method' => 'CASH',
+                'date' => now()->toDateString(),
+                'reference' => $this->sale->reference,
+            ]));
+        }
+
+        $html = $this->actingAs($viewer)
+            ->get(route('pos.global-payments.show', $this->transaction->id))
+            ->assertOk()->getContent();
+        $dom = new \DOMDocument();
+        @$dom->loadHTML($html);
+        $xpath = new \DOMXPath($dom);
+        $rows = $xpath->query('//tr[td/strong[contains(text(), "'.$this->sale->reference.'")]]');
+        $this->assertSame(1, $rows->length);
+        $rowText = $rows->item(0)->textContent;
+        $this->assertStringContainsString(format_currency(25000), $rowText);
+        $this->assertStringContainsString(format_currency(75000), $rowText);
+        $this->assertStringNotContainsString(format_currency(1025000), $rowText);
+
+        $history = $this->get(route('pos.global-payments.history', $this->transaction->id))
+            ->assertOk()->getContent();
+        $this->assertStringContainsString('text-decoration-line-through', $history);
+    }
+
     public function test_index_workspace_wires_cross_component_card_filter_loading_overlay()
     {
         $viewOnlyUser = User::factory()->create();

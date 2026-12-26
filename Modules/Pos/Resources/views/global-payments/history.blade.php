@@ -87,17 +87,17 @@
                                 </thead>
                                 <tbody>
                                     @forelse($salePayments as $payment)
-                                        <tr class="{{ $payment->is_invalidated ? 'table-secondary text-muted' : '' }}">
+                                        <tr class="{{ $payment->isInvalidated() ? 'table-secondary text-muted' : '' }}">
                                             <td>{{ \Carbon\Carbon::parse($payment->date)->format('d/m/Y') }}</td>
                                             <td><strong>{{ $payment->reference }}</strong></td>
                                             <td>{{ $payment->sale?->reference ?? '-' }}</td>
                                             <td>{{ $payment->sale?->tenantSetting?->company_name ?? 'N/A' }}</td>
                                             <td>{{ $payment->paymentMethod?->name ?? $payment->payment_method }}</td>
-                                            <td class="text-end fw-bold {{ $payment->is_invalidated ? 'text-decoration-line-through' : 'text-success' }}">
+                                            <td class="text-end fw-bold {{ $payment->isInvalidated() ? 'text-decoration-line-through' : 'text-success' }}">
                                                 {{ format_currency($payment->amount) }}
                                             </td>
                                             <td class="text-center">
-                                                @if($payment->is_invalidated)
+                                                @if($payment->isInvalidated())
                                                     <span class="badge bg-danger">Dibatalkan / Invalid</span>
                                                 @else
                                                     <span class="badge bg-success">Aktif</span>

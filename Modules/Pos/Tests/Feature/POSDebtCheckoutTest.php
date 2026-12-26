@@ -1582,6 +1582,100 @@ class POSDebtCheckoutTest extends TestCase
             ->assertStatus(201);
     }
 
+    public function test_pos_16924_shaped_split_debt_with_free_accessory_owner_does_not_duplicate_payment(): void
+    {
+        $context = $this->createSplitCheckoutContext(true);
+
+        // Main owner item: Rp13,100,000 fulfilled only by terminal owner location
+        $mainProduct = $this->createCustomPricedSplitStockProduct(
+            $context['setting'],
+            $context['terminal_location'],
+            $context['source_location'],
+            $context['tax'],
+            13100000,
+            1,
+            0
+        );
+
+        // Free accessory item: Rp0 fulfilled only by second owner location
+        $freeAccessory = $this->createCustomPricedSplitStockProduct(
+            $context['setting'],
+            $context['terminal_location'],
+            $context['source_location'],
+            $context['tax'],
+            0,
+            0,
+            1
+        );
+
+        $this->addCartLine($context['cashier'], $context['setting'], $mainProduct->id, 1);
+        $this->addCartLine($context['cashier'], $context['setting'], $freeAccessory->id, 1);
+        $this->selectCustomerInCart($context['cashier'], $context['setting'], $context['customer']);
+
+        $term = PaymentTerm::query()->create(['name' => 'Net 30 POS 16924', 'longevity' => 30]);
+
+        $response = $this->finalize($context['cashier'], $context['setting'], [
+            'idempotency_key' => 'K-DEBT-16924-REG-001',
+            'is_debt' => true,
+            'payment_term_id' => $term->id,
+            'payments' => [
+                [
+                    'payment_method_id' => $context['methods']['cash']->id,
+                    'amount_paid' => 1000000,
+                ],
+            ],
+        ]);
+
+        $response->assertStatus(201);
+        $payload = $response->json();
+
+        $splitGroups = $payload['split_groups'] ?? [];
+        $this->assertCount(2, $splitGroups);
+
+        $checkoutId = (int) ($payload['pos_checkout_id'] ?? 0);
+        $checkout = \Modules\Pos\Entities\PosCheckout::query()->findOrFail($checkoutId);
+        $transaction = \Modules\Pos\Entities\PosTransaction::query()->findOrFail((int) $checkout->pos_transaction_id);
+
+        $saleIds = array_values(array_map(static fn (array $g): int => (int) $g['sale_id'], $splitGroups));
+        $sales = Sale::query()->with(['salePayments', 'saleDetails'])->whereIn('id', $saleIds)->get();
+        $this->assertCount(2, $sales);
+
+        $mainSale = $sales->first(fn (Sale $s): bool => (float) $s->total_amount === 13100000.0);
+        $freeSale = $sales->first(fn (Sale $s): bool => (float) $s->total_amount === 0.0);
+        $this->assertNotNull($mainSale);
+        $this->assertNotNull($freeSale);
+
+        // Exactly one legitimate payment of Rp1,000,000 on mainSale, zero payments on freeSale
+        $this->assertCount(1, $mainSale->salePayments);
+        $this->assertEquals(1000000.0, round((float) $mainSale->salePayments->first()->amount, 2));
+        $this->assertEquals(1000000.0, round((float) $mainSale->paid_amount, 2));
+        $this->assertEquals(12100000.0, round((float) $mainSale->due_amount, 2));
+        $this->assertSame('PARTIAL', strtoupper((string) $mainSale->payment_status));
+
+        $this->assertCount(0, $freeSale->salePayments);
+        $this->assertEquals(0.0, round((float) $freeSale->paid_amount, 2));
+        $this->assertEquals(0.0, round((float) $freeSale->due_amount, 2));
+        $this->assertSame('PAID', strtoupper((string) $freeSale->payment_status));
+
+        // Line totals & cost snapshots remain unchanged
+        $this->assertEquals(13100000.0, round((float) $mainSale->saleDetails->sum('sub_total'), 2));
+        $this->assertEquals(0.0, round((float) $freeSale->saleDetails->sum('sub_total'), 2));
+
+        // Aggregate POS settlement projection reflects paid Rp1,000,000, due Rp12,100,000, status Partial
+        $projection = app(\Modules\Pos\Services\PosSettlementProjectionService::class)->project($transaction);
+        $this->assertEquals(13100000.0, $projection['total_amount']);
+        $this->assertEquals(1000000.0, $projection['effective_paid']);
+        $this->assertEquals(12100000.0, $projection['live_due']);
+        $this->assertSame('Partial', $projection['payment_status']);
+
+        // Authoritative PosCheckoutPaymentAllocation rows conserve the Rp1,000,000 applied payment
+        $allocations = \Modules\Pos\Entities\PosCheckoutPaymentAllocation::query()
+            ->where('pos_checkout_id', $checkoutId)
+            ->get();
+        $this->assertCount(2, $allocations);
+        $this->assertSame(100000000, (int) $allocations->sum('allocated_amount_minor_units'));
+    }
+
     private function finalize(User $cashier, Setting $setting, array $payload)
     {
         return $this->actingAs($cashier)

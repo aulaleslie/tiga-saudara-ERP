@@ -1593,7 +1593,19 @@ class FinalizePosCheckoutService
                 }
 
                 if ((bool) ($payment['is_multi_payment'] ?? false)) {
-                    $this->persistPaymentAllocations($checkoutId, $payment, $splitGroups);
+                    $expectedAppliedPaidMinor = $isDebt
+                        ? (int) round($paidTotal * 100, 0, PHP_ROUND_HALF_UP)
+                        : (int) round($actualGrandTotal * 100, 0, PHP_ROUND_HALF_UP);
+
+                    $this->persistPaymentAllocations(
+                        checkoutId: $checkoutId,
+                        payment: $payment,
+                        splitGroups: $splitGroups,
+                        authoritativeAllocations: is_array($postingResult['payment_allocations'] ?? null)
+                            ? $postingResult['payment_allocations']
+                            : null,
+                        expectedAppliedPaidMinor: $expectedAppliedPaidMinor
+                    );
                 }
 
                 // Determine cash amount for the session
@@ -2039,23 +2051,46 @@ class FinalizePosCheckoutService
     }
 
     /**
-     * Persist payment entries and their allocations to split groups for traceability.
+     * Persist payment entries and their authoritative allocations to split groups for traceability.
      *
      * @param  int  $checkoutId
      * @param  array{is_multi_payment:bool,payments?:array,amount_paid:float}  $payment
-     * @param  array<int, array>  $splitGroups
+     * @param  array<int, array<string, mixed>>  $splitGroups
+     * @param  array<int, array{payment_index:int,split_key:string,allocated_amount_minor_units:int}>|null  $authoritativeAllocations
+     * @param  int|null  $expectedAppliedPaidMinor
      * @return void
      */
-    private function persistPaymentAllocations(int $checkoutId, array $payment, array $splitGroups): void
-    {
+    private function persistPaymentAllocations(
+        int $checkoutId,
+        array $payment,
+        array $splitGroups,
+        ?array $authoritativeAllocations = null,
+        ?int $expectedAppliedPaidMinor = null
+    ): void {
         if (! (bool) ($payment['is_multi_payment'] ?? false)) {
             return; // Only persist for multi-payment
         }
 
-        $payments = is_array($payment['payments'] ?? null) ? $payment['payments'] : [];
+        $payments = array_values(is_array($payment['payments'] ?? null) ? $payment['payments'] : []);
         if (empty($payments)) {
             return;
         }
+
+        // Index authoritative allocations by [payment_index][split_key] => allocated_amount_minor_units
+        $allocationMap = [];
+        if (is_array($authoritativeAllocations)) {
+            foreach ($authoritativeAllocations as $alloc) {
+                $pIdx = (int) ($alloc['payment_index'] ?? -1);
+                $sKey = (string) ($alloc['split_key'] ?? '');
+                $amtMinor = (int) ($alloc['allocated_amount_minor_units'] ?? 0);
+                if ($pIdx >= 0 && $sKey !== '' && $amtMinor > 0) {
+                    $allocationMap[$pIdx][$sKey] = ($allocationMap[$pIdx][$sKey] ?? 0) + $amtMinor;
+                }
+            }
+        }
+
+        $persistedTotalMinor = 0;
+        $persistedByGroupMinor = [];
 
         foreach ($payments as $paymentIndex => $paymentData) {
             $paymentMethodId = (int) ($paymentData['payment_method_id'] ?? 0);
@@ -2071,19 +2106,47 @@ class FinalizePosCheckoutService
                 'sequence_order' => $paymentIndex,
             ]);
 
-            // For each split group, track that we have this payment
-            // (In a full implementation, we would track the exact allocation amount per payment per group)
             foreach ($splitGroups as $splitGroup) {
                 $splitKey = (string) ($splitGroup['split_key'] ?? '');
-                if ($splitKey !== '') {
-                    // This is a simplified traceability entry
-                    // A full implementation would use the ownership-priority allocation result
-                    PosCheckoutPaymentAllocation::query()->create([
-                        'pos_checkout_id' => $checkoutId,
-                        'pos_checkout_payment_id' => $paymentEntry->id,
-                        'split_group_key' => $splitKey,
-                        'allocated_amount_minor_units' => 0, // Will be calculated from split group paid_total
-                    ]);
+                if ($splitKey === '') {
+                    continue;
+                }
+
+                $allocatedMinor = (int) ($allocationMap[$paymentIndex][$splitKey] ?? 0);
+
+                PosCheckoutPaymentAllocation::query()->create([
+                    'pos_checkout_id' => $checkoutId,
+                    'pos_checkout_payment_id' => $paymentEntry->id,
+                    'split_group_key' => $splitKey,
+                    'allocated_amount_minor_units' => $allocatedMinor,
+                ]);
+
+                $persistedTotalMinor += $allocatedMinor;
+                $persistedByGroupMinor[$splitKey] = ($persistedByGroupMinor[$splitKey] ?? 0) + $allocatedMinor;
+            }
+        }
+
+        // Enforce minor-unit conservation for split checkouts with authoritative allocations
+        if ($splitGroups !== [] && is_array($authoritativeAllocations)) {
+            if ($expectedAppliedPaidMinor !== null && $persistedTotalMinor !== $expectedAppliedPaidMinor) {
+                throw new PosCheckoutPostingException(
+                    'POSTING_RECONCILIATION_MISMATCH',
+                    "Persisted checkout payment allocations ({$persistedTotalMinor}) do not conserve applied settlement ({$expectedAppliedPaidMinor})."
+                );
+            }
+
+            foreach ($splitGroups as $splitGroup) {
+                $splitKey = (string) ($splitGroup['split_key'] ?? '');
+                if ($splitKey === '') {
+                    continue;
+                }
+                $expectedGroupMinor = (int) round((float) ($splitGroup['paid_total'] ?? 0) * 100, 0, PHP_ROUND_HALF_UP);
+                $actualGroupMinor = (int) ($persistedByGroupMinor[$splitKey] ?? 0);
+                if ($actualGroupMinor !== $expectedGroupMinor) {
+                    throw new PosCheckoutPostingException(
+                        'POSTING_RECONCILIATION_MISMATCH',
+                        "Persisted allocations ({$actualGroupMinor}) for split group {$splitKey} do not match group paid total ({$expectedGroupMinor})."
+                    );
                 }
             }
         }

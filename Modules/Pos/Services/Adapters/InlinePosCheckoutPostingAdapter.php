@@ -59,6 +59,11 @@ class InlinePosCheckoutPostingAdapter implements PosCheckoutPostingAdapter
         $isDebt = (bool) ($context['is_debt'] ?? false);
         $paymentTermId = isset($context['payment_term_id']) ? (int) $context['payment_term_id'] : null;
         $downPaymentAmount = round((float) ($payment['amount_paid'] ?? 0), 2);
+        $grandTotal = round((float) ($totals['grand_total'] ?? 0), 2);
+        $discountTotal = round((float) ($totals['discount_total'] ?? 0), 2);
+
+        $paidAmount = $isDebt ? $downPaymentAmount : $grandTotal;
+        $dueAmount = max(0.0, round($grandTotal - $paidAmount, 2));
 
         // Handle both single-payment and multi-payment contexts
         $isMultiPayment = (bool) ($payment['is_multi_payment'] ?? false);
@@ -70,7 +75,7 @@ class InlinePosCheckoutPostingAdapter implements PosCheckoutPostingAdapter
         if ($isMultiPayment) {
             // For multi-payment: use first payment method for sale_payment row
             $payments = is_array($payment['payments'] ?? null) ? $payment['payments'] : [];
-            if (empty($payments) && (!$isDebt || $downPaymentAmount > 0)) {
+            if (empty($payments) && $paidAmount > 0) {
                 throw new PosCheckoutValidationException('PAYMENT_INVALID', 'Array pembayaran kosong.');
             }
             if (!empty($payments)) {
@@ -89,7 +94,7 @@ class InlinePosCheckoutPostingAdapter implements PosCheckoutPostingAdapter
 
         $paymentMethod = null;
 
-        if ($downPaymentAmount > 0 || !$isDebt) {
+        if ($paidAmount > 0) {
             if ($paymentMethodId <= 0) {
                 throw new PosCheckoutValidationException('PAYMENT_INVALID', 'Metode pembayaran diperlukan.');
             }
@@ -100,23 +105,22 @@ class InlinePosCheckoutPostingAdapter implements PosCheckoutPostingAdapter
             }
         }
 
-        $grandTotal = round((float) ($totals['grand_total'] ?? 0), 2);
-        $discountTotal = round((float) ($totals['discount_total'] ?? 0), 2);
-
         $totalPostedTaxTotal = 0.0;
 
-        $paidAmount = $grandTotal;
-        $dueAmount = 0;
-        $paymentStatus = 'Paid';
+        if ($dueAmount <= 0.0) {
+            $paymentStatus = 'Paid';
+        } elseif ($paidAmount > 0.0) {
+            $paymentStatus = 'Partial';
+        } else {
+            $paymentStatus = 'Unpaid';
+        }
+
         $salePaymentTermId = PaymentTerm::defaultCodTermId();
         $dueDate = $context['due_date'] ?? now()->toDateString();
         $checkoutDate = $context['checkout_date'] ?? now()->toDateString();
         $salePaymentMethodStr = strtoupper($paymentMethod->name ?? 'CUSTOM');
 
         if ($isDebt) {
-            $paidAmount = $downPaymentAmount;
-            $dueAmount = round($grandTotal - $paidAmount, 2);
-            $paymentStatus = $paidAmount > 0 ? 'Partial' : 'Unpaid';
             $salePaymentTermId = $paymentTermId;
 
             if (empty($context['due_date'])) {
@@ -538,17 +542,16 @@ class InlinePosCheckoutPostingAdapter implements PosCheckoutPostingAdapter
 
         // Create SalePayment(s)
         $lastSalePaymentId = null;
+        $stageMappings = [];
 
         if ($isMultiPayment) {
-            // Create one SalePayment per payment method
-            $payments = is_array($payment['payments'] ?? null) ? $payment['payments'] : [];
-
-            $stageMappings = [];
+            // Create one SalePayment per payment method only when this Sale has positive settlement
+            $payments = ($paidAmount > 0 && is_array($payment['payments'] ?? null)) ? $payment['payments'] : [];
 
             foreach ($payments as $paymentEntry) {
                 $entryAmount = (float) ($paymentEntry['amount_minor_units'] ?? 0) / 100;
 
-                // Task 3.4: Skip creating SalePayment for any payment entry with amount <= 0
+                // Skip creating SalePayment for any payment entry with amount <= 0
                 if ($entryAmount <= 0) {
                     continue;
                 }
@@ -580,8 +583,8 @@ class InlinePosCheckoutPostingAdapter implements PosCheckoutPostingAdapter
                 }
             }
         } else {
-            // Single-payment: keep existing logic (one SalePayment per sale)
-            if ($downPaymentAmount > 0 || !$isDebt) {
+            // Single-payment: create SalePayment only when this Sale receives positive payment
+            if ($paidAmount > 0) {
                 $salePayment = SalePayment::query()->create([
                     'sale_id' => $sale->id,
                     'amount' => $paidAmount,

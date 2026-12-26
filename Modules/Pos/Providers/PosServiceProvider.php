@@ -36,6 +36,7 @@ class PosServiceProvider extends ServiceProvider
             \Modules\Pos\Console\VerifyKasBonMySqlCollectionCommand::class,
             \Modules\Pos\Console\PosRepairReturnBalancesCommand::class,
             \Modules\Pos\Console\PosRepairReplacementAccountingCommand::class,
+            \Modules\Pos\Console\PosRepairSplitPaymentsCommand::class,
         ]);
     }
 
