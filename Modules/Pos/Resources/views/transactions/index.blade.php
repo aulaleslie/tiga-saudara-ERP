@@ -362,7 +362,7 @@
                             id="pos-transaction-search"
                             type="text"
                             class="form-control"
-                            placeholder="Kode transaksi, no. struk, pelanggan, produk, paket..."
+                            placeholder="Kode transaksi, no. struk, pelanggan, catatan, produk, paket..."
                             autocomplete="off"
                         >
                     </div>
@@ -388,7 +388,7 @@
                     </div>
                 </div>
                 <div class="pos-guidance mt-2">
-                    <strong>Kata Kunci</strong> mencocokkan semua kata pada kode transaksi, nomor struk, pelanggan, produk, dan paket.
+                    <strong>Kata Kunci</strong> mencocokkan semua kata pada kode transaksi, nomor struk, pelanggan, catatan, produk, dan paket.
                     <strong>Barcode / Nomor Seri</strong> mencocokkan nilai persis.
                     Pencarian atau filter status, pelanggan, produk, dan kategori otomatis mencakup <strong>Semua tanggal</strong> kecuali <strong>Batasi tanggal</strong> diaktifkan.
                 </div>

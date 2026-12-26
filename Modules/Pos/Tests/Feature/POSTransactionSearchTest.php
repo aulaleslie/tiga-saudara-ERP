@@ -257,11 +257,11 @@ class POSTransactionSearchTest extends PosTransactionFeatureTestCase
         $resMiss = $this->getJson(route('pos.transactions.data', ['q' => 'budi drill nonexistent', 'date_mode' => 'all']));
         $this->assertSame([], collect($resMiss->json('data'))->pluck('id')->all());
 
-        // Keyword MUST NOT match barcode, serial, or unrelated note field
+        // Keyword MUST NOT match barcode or serial, and MUST match transaction note
         $this->assertSame([], collect($this->getJson(route('pos.transactions.data', ['q' => 'BC-ONLY-999111', 'date_mode' => 'all']))->json('data'))->pluck('id')->all());
         $this->assertSame([], collect($this->getJson(route('pos.transactions.data', ['q' => 'CAPTURED-BC-777', 'date_mode' => 'all']))->json('data'))->pluck('id')->all());
         $this->assertSame([], collect($this->getJson(route('pos.transactions.data', ['q' => 'SN-SECRET-888', 'date_mode' => 'all']))->json('data'))->pluck('id')->all());
-        $this->assertSame([], collect($this->getJson(route('pos.transactions.data', ['q' => 'rahasia', 'date_mode' => 'all']))->json('data'))->pluck('id')->all());
+        $this->assertSame([$txnBudi->id], collect($this->getJson(route('pos.transactions.data', ['q' => 'rahasia', 'date_mode' => 'all']))->json('data'))->pluck('id')->all());
     }
 
     public function test_exact_identity_search_covers_barcodes_serials_collisions_and_combines_with_keyword(): void
@@ -1006,6 +1006,232 @@ class POSTransactionSearchTest extends PosTransactionFeatureTestCase
             ]));
             $combinedRes->assertOk();
             $this->assertSame([$olderDraftA->id], collect($combinedRes->json('data'))->pluck('id')->all());
+        } finally {
+            Carbon::setTestNow();
+        }
+    }
+
+    public function test_note_keyword_search_supports_partial_case_insensitive_cross_field_literal_wildcards_and_empty_notes(): void
+    {
+        $setting = $this->createSetting('BIZ POS NOTE SEARCH');
+        [$terminal, $location] = $this->createTerminalWithLocation($setting);
+        $user = $this->createUserForSetting($setting, 'POS NOTE SEARCH USER', ['pos.access', 'pos.transactions.view']);
+        $session = $this->openSession($setting, $terminal, $user);
+
+        $budi = $this->createCustomer($setting, 'Budi Pengiriman');
+        $siti = $this->createCustomer($setting, 'Siti Regular');
+
+        $product = $this->createStockedProduct($setting, $location, [
+            'product_code' => 'SKU-NOTE-01',
+            'product_name' => 'Kabel Roll Standar',
+        ]);
+
+        // Txn 1: Budi + delivery note with literal %, _, !
+        $txnNoteMatch = $this->createTransaction($setting, $session, $user->id, [
+            'code' => 'DOC-NOTE-001',
+            'customer_id' => $budi->id,
+            'note' => 'Prioritas Delivery Gudang Utara 50%_promo!khusus',
+        ]);
+        $this->addLine($txnNoteMatch, $product);
+
+        // Txn 2: Siti + delivery note (no Budi)
+        $txnNoteOnlySiti = $this->createTransaction($setting, $session, $user->id, [
+            'code' => 'DOC-NOTE-002',
+            'customer_id' => $siti->id,
+            'note' => 'Delivery reguler tanpa diskon 50Xpromo',
+        ]);
+        $this->addLine($txnNoteOnlySiti, $product);
+
+        // Txn 3: Budi + null note
+        $txnNullNote = $this->createTransaction($setting, $session, $user->id, [
+            'code' => 'DOC-NOTE-003',
+            'customer_id' => $budi->id,
+            'note' => null,
+        ]);
+        $this->addLine($txnNullNote, $product);
+
+        // Txn 4: Siti + empty string note
+        $txnEmptyNote = $this->createTransaction($setting, $session, $user->id, [
+            'code' => 'DOC-NOTE-004',
+            'customer_id' => $siti->id,
+            'note' => '',
+        ]);
+        $this->addLine($txnEmptyNote, $product);
+
+        $this->actingAsInSetting($user, $setting);
+
+        // 1. Note-only partial and case-insensitive match
+        $resPartial = $this->getJson(route('pos.transactions.data', ['q' => 'gUdAnG uTaRa', 'date_mode' => 'all']));
+        $resPartial->assertOk();
+        $this->assertSame([$txnNoteMatch->id], collect($resPartial->json('data'))->pluck('id')->all());
+
+        // 2. Cross-field tokens (customer + note), order- and case-insensitive
+        $resCross = $this->getJson(route('pos.transactions.data', ['q' => 'DELIVERY budi', 'date_mode' => 'all']));
+        $resCross->assertOk();
+        $this->assertSame([$txnNoteMatch->id], collect($resCross->json('data'))->pluck('id')->all());
+
+        // 3. Missing token rejects even when other tokens match customer and note
+        $resMissing = $this->getJson(route('pos.transactions.data', ['q' => 'budi delivery tidakada', 'date_mode' => 'all']));
+        $resMissing->assertOk();
+        $this->assertSame([], collect($resMissing->json('data'))->pluck('id')->all());
+
+        // 4. Literal %, _, ! in notes do not act as SQL wildcards or escape noise
+        $resLiteral = $this->getJson(route('pos.transactions.data', ['q' => '50%_PROMO!KHUSUS', 'date_mode' => 'all']));
+        $resLiteral->assertOk();
+        $this->assertSame([$txnNoteMatch->id], collect($resLiteral->json('data'))->pluck('id')->all());
+
+        $resNoWildcardExpand = $this->getJson(route('pos.transactions.data', ['q' => '50%Xpromo!khusus', 'date_mode' => 'all']));
+        $resNoWildcardExpand->assertOk();
+        $this->assertSame([], collect($resNoWildcardExpand->json('data'))->pluck('id')->all());
+
+        $resUnderscoreLiteral = $this->getJson(route('pos.transactions.data', ['q' => '50_promo', 'date_mode' => 'all']));
+        $resUnderscoreLiteral->assertOk();
+        $this->assertSame([], collect($resUnderscoreLiteral->json('data'))->pluck('id')->all());
+
+        // 5. Null and empty notes remain searchable by other fields without errors or invented note matches
+        $resBudiAll = $this->getJson(route('pos.transactions.data', ['q' => 'Budi Pengiriman', 'date_mode' => 'all']));
+        $resBudiAll->assertOk();
+        $this->assertEqualsCanonicalizing(
+            [$txnNoteMatch->id, $txnNullNote->id],
+            collect($resBudiAll->json('data'))->pluck('id')->all()
+        );
+
+        $resEmptyCode = $this->getJson(route('pos.transactions.data', ['q' => 'DOC-NOTE-004', 'date_mode' => 'all']));
+        $resEmptyCode->assertOk();
+        $this->assertSame([$txnEmptyNote->id], collect($resEmptyCode->json('data'))->pluck('id')->all());
+    }
+
+    public function test_note_keyword_search_preserves_date_scope_business_isolation_combined_filters_and_pagination(): void
+    {
+        Carbon::setTestNow(Carbon::create(2026, 3, 12, 10, 0, 0));
+
+        try {
+            $settingA = $this->createSetting('BIZ POS NOTE SCOPE A');
+            $settingB = $this->createSetting('BIZ POS NOTE SCOPE B');
+            [$terminalA, $locationA] = $this->createTerminalWithLocation($settingA);
+            [$terminalB, $locationB] = $this->createTerminalWithLocation($settingB);
+
+            $userA = $this->createUserForSetting($settingA, 'POS NOTE SCOPE USER A', ['pos.access', 'pos.transactions.view']);
+            $sessionA = $this->openSession($settingA, $terminalA, $userA);
+            $sessionB = $this->openSession($settingB, $terminalB, $userA);
+
+            $custA1 = $this->createCustomer($settingA, 'Pelanggan Nota A1');
+            $custA2 = $this->createCustomer($settingA, 'Pelanggan Nota A2');
+            $prodA1 = $this->createStockedProduct($settingA, $locationA, [
+                'product_code' => 'NS-PROD-1',
+                'product_name' => 'Bor Nota Satu',
+            ]);
+            $prodA2 = $this->createStockedProduct($settingA, $locationA, [
+                'product_code' => 'NS-PROD-2',
+                'product_name' => 'Cat Nota Dua',
+            ]);
+            $prodB = $this->createStockedProduct($settingB, $locationB, [
+                'product_code' => 'NS-PROD-B',
+                'product_name' => 'Bor Bisnis B',
+            ]);
+
+            // 11 older matching transactions in setting A (created 10 days ago) to test all-date search & pagination
+            $olderMatchingIds = [];
+            for ($i = 1; $i <= 11; $i++) {
+                $isFirst = ($i === 1);
+                $txn = $this->createTransaction($settingA, $sessionA, $userA->id, [
+                    'code' => sprintf('DOC-NS-OLD-%02d', $i),
+                    'status' => $isFirst ? PosTransaction::STATUS_DRAFT : PosTransaction::STATUS_COMPLETED,
+                    'customer_id' => $isFirst ? $custA1->id : $custA2->id,
+                    'note' => sprintf('Instruksi kirim_proyek_khusus batch %02d', $i),
+                ]);
+                PosTransaction::whereKey($txn->id)->update([
+                    'created_at' => Carbon::create(2026, 3, 2, 9, $i, 0),
+                    'updated_at' => Carbon::create(2026, 3, 2, 9, $i, 0),
+                ]);
+                // Add two lines to verify no duplicate transactions in result or pagination totals
+                $this->addLine($txn, $isFirst ? $prodA1 : $prodA2);
+                $this->addLine($txn, $prodA2);
+                $olderMatchingIds[] = $txn->id;
+            }
+            $targetDraftId = $olderMatchingIds[0];
+
+            // Today's matching transaction in setting A
+            $todayMatchingA = $this->createTransaction($settingA, $sessionA, $userA->id, [
+                'code' => 'DOC-NS-TODAY-A',
+                'status' => PosTransaction::STATUS_COMPLETED,
+                'customer_id' => $custA2->id,
+                'note' => 'Instruksi kirim_proyek_khusus hari ini',
+            ]);
+            PosTransaction::whereKey($todayMatchingA->id)->update([
+                'created_at' => Carbon::create(2026, 3, 12, 8, 30, 0),
+                'updated_at' => Carbon::create(2026, 3, 12, 8, 30, 0),
+            ]);
+            $this->addLine($todayMatchingA, $prodA2);
+
+            // Cross-business lookalike in setting B with identical note (must remain hidden)
+            $otherBizTxn = $this->createTransaction($settingB, $sessionB, $userA->id, [
+                'code' => 'DOC-NS-OTHER-B',
+                'status' => PosTransaction::STATUS_DRAFT,
+                'customer_id' => $custA1->id,
+                'note' => 'Instruksi kirim_proyek_khusus bisnis lain',
+            ]);
+            PosTransaction::whereKey($otherBizTxn->id)->update([
+                'created_at' => Carbon::create(2026, 3, 2, 10, 0, 0),
+                'updated_at' => Carbon::create(2026, 3, 2, 10, 0, 0),
+            ]);
+            $this->addLine($otherBizTxn, $prodB);
+
+            $this->actingAsInSetting($userA, $settingA);
+
+            // 1. Without explicit dates, note search finds older + today transactions in setting A only, with accurate pagination totals & no duplicates
+            $page1 = $this->getJson(route('pos.transactions.data', [
+                'q' => 'kirim_proyek_khusus',
+                'per_page' => 10,
+                'page' => 1,
+            ]));
+            $page1->assertOk()
+                ->assertJsonPath('meta.date_mode', 'all')
+                ->assertJsonPath('pagination.total', 12)
+                ->assertJsonPath('pagination.last_page', 2)
+                ->assertJsonCount(10, 'data');
+
+            $page2 = $this->getJson(route('pos.transactions.data', [
+                'q' => 'kirim_proyek_khusus',
+                'per_page' => 10,
+                'page' => 2,
+            ]));
+            $page2->assertOk()
+                ->assertJsonPath('pagination.total', 12)
+                ->assertJsonCount(2, 'data');
+
+            $allReturnedIds = array_merge(
+                collect($page1->json('data'))->pluck('id')->all(),
+                collect($page2->json('data'))->pluck('id')->all()
+            );
+            $this->assertCount(12, array_unique($allReturnedIds));
+            $this->assertNotContains($otherBizTxn->id, $allReturnedIds);
+            $this->assertContains($todayMatchingA->id, $allReturnedIds);
+            $this->assertContains($targetDraftId, $allReturnedIds);
+
+            // 2. Explicit date restriction limits note matches to the requested range
+            $todayRangeRes = $this->getJson(route('pos.transactions.data', [
+                'q' => 'kirim_proyek_khusus',
+                'date_mode' => 'range',
+                'date_from' => '2026-03-12',
+                'date_to' => '2026-03-12',
+            ]));
+            $todayRangeRes->assertOk()
+                ->assertJsonPath('meta.date_mode', 'range')
+                ->assertJsonPath('pagination.total', 1);
+            $this->assertSame([$todayMatchingA->id], collect($todayRangeRes->json('data'))->pluck('id')->all());
+
+            // 3. Combined status + customer + product + note keyword filters enforce AND and business isolation
+            $combinedRes = $this->getJson(route('pos.transactions.data', [
+                'q' => 'kirim_proyek_khusus',
+                'status' => [PosTransaction::STATUS_DRAFT],
+                'customer_ids' => [$custA1->id],
+                'product_ids' => [$prodA1->id],
+                'date_mode' => 'all',
+            ]));
+            $combinedRes->assertOk()
+                ->assertJsonPath('pagination.total', 1);
+            $this->assertSame([$targetDraftId], collect($combinedRes->json('data'))->pluck('id')->all());
         } finally {
             Carbon::setTestNow();
         }

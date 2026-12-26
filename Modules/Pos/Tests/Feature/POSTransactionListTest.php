@@ -373,6 +373,7 @@ class POSTransactionListTest extends PosTransactionFeatureTestCase
         $this->get(route('pos.transactions.index'))
             ->assertOk()
             ->assertSee('Kata Kunci')
+            ->assertSee('placeholder="Kode transaksi, no. struk, pelanggan, catatan, produk, paket..."', false)
             ->assertSee('Barcode / Nomor Seri')
             ->assertSee('Batasi tanggal')
             ->assertSee('Dibuat')

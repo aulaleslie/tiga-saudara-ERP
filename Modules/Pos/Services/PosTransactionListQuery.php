@@ -136,7 +136,10 @@ class PosTransactionListQuery
                         ->whereRaw("LOWER(customers.customer_name) LIKE ? ESCAPE '!'", [$likePattern]);
                 });
 
-                // 4. Transaction lines: saved/current product names & codes, bundle name, persisted/current component names & codes
+                // 4. Transaction-level note
+                $tokenQ->orWhereRaw("LOWER(pos_transactions.note) LIKE ? ESCAPE '!'", [$likePattern]);
+
+                // 5. Transaction lines: saved/current product names & codes, bundle name, persisted/current component names & codes
                 $tokenQ->orWhereHas('lines', function (Builder $lineQ) use ($likePattern) {
                     $lineQ->where(function (Builder $itemQ) use ($likePattern) {
                         $itemQ->whereRaw("LOWER(pos_transaction_lines.product_name_snapshot) LIKE ? ESCAPE '!'", [$likePattern])
