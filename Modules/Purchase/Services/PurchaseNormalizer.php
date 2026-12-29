@@ -14,10 +14,20 @@ class PurchaseNormalizer
      *     computed_discount_amount: float
      * }
      */
+    /** Transient cart-option flag set only when an explicit monetary edit occurred. */
+    public const EXPLICIT_EDIT_FLAG = 'pricing_explicitly_edited';
+
     /** @var array<int, float> Tax rates by id, memoized per normalize() call. */
     private array $taxRateCache = [];
 
     private ?float $defaultTaxRate = null;
+
+    private ?PurchaseLinePricingCalculator $pricingCalculator = null;
+
+    private function pricingCalculator(): PurchaseLinePricingCalculator
+    {
+        return $this->pricingCalculator ??= app(PurchaseLinePricingCalculator::class);
+    }
 
     public function normalize(
         array $header,
@@ -88,10 +98,14 @@ class PurchaseNormalizer
         $totalAmount = $this->roundMoney($totalSubTotal - $computedDiscountAmount + $shippingAmount);
         $dueAmount = $this->roundMoney(max($totalAmount - $paidAmount, 0));
 
+        $hasPreservedHistoricalTax = ! $isPkp && $taxAmount > 0.0 && collect($details)->contains(
+            static fn (array $detail): bool => ! empty($detail['_unchanged_historical']) && (float) ($detail['product_tax_amount'] ?? 0) > 0.0
+        );
+
         $normalizedHeader = [
             'tax_id' => $isPkp ? $this->normalizeNullableInt($header['tax_id'] ?? null) : null,
             'tax_percentage' => $isPkp ? $this->toFloat($header['tax_percentage'] ?? 0) : 0.0,
-            'tax_amount' => $isPkp ? $this->roundMoney($taxAmount) : 0.0,
+            'tax_amount' => ($isPkp || $hasPreservedHistoricalTax) ? $this->roundMoney($taxAmount) : 0.0,
             'discount_percentage' => $discountPercentage,
             'discount_amount' => $discountAmount,
             'shipping_amount' => $this->roundMoney($shippingAmount),
@@ -125,23 +139,59 @@ class PurchaseNormalizer
                 : 0.0);
         $price = $this->toFloat(data_get($detailInput, 'price', $unitPrice));
         $discountAmount = $this->toFloat($options['product_discount'] ?? data_get($detailInput, 'discount') ?? data_get($detailInput, 'product_discount_amount'));
-        $pricingSource = (string) ($options['pricing_source'] ?? data_get($detailInput, 'pricing_source') ?? 'manual');
+        $pricingSource = strtolower(trim((string) ($options['pricing_source'] ?? data_get($detailInput, 'pricing_source') ?? 'manual')));
+
+        $recalcRequired = (bool) (
+            $options[\App\Support\RowTotalRoundingCalculator::RECALC_FLAG]
+                ?? data_get($detailInput, \App\Support\RowTotalRoundingCalculator::RECALC_FLAG)
+                ?? false
+        );
+        $explicitlyEdited = (bool) (
+            $options[self::EXPLICIT_EDIT_FLAG]
+                ?? data_get($detailInput, self::EXPLICIT_EDIT_FLAG)
+                ?? false
+        );
 
         $productId = (int) (data_get($detailInput, 'id') ?? data_get($detailInput, 'product_id') ?? 0);
         $convId = data_get($detailInput, 'product_unit_conversion_id') ?? data_get($detailInput, 'options.product_unit_conversion_id');
         $unitId = data_get($detailInput, 'purchase_unit_id') ?? data_get($detailInput, 'options.purchase_unit_id');
 
+        $detailId = data_get($detailInput, 'options.purchase_detail_id')
+            ?? data_get($detailInput, 'options.' . \Modules\Purchase\Services\PurchaseMonetaryEditService::DETAIL_ID_OPTION)
+            ?? data_get($detailInput, 'purchase_detail_id');
+        $existingDetail = ($detailId && isset($trustedDetailsMap[(int) $detailId]))
+            ? $trustedDetailsMap[(int) $detailId]
+            : null;
+
+        // An unchanged historical row retains its full persisted monetary representation,
+        // including pre-existing mismatches or high-precision snapshots, without silent repair.
+        if (
+            $existingDetail !== null
+            && ! $recalcRequired
+            && ! $explicitlyEdited
+            && $this->isUnchangedHistoricalRow($existingDetail, $detailInput, $options, $productId, $convId, $unitId, $isPkp)
+        ) {
+            return $this->buildUnchangedHistoricalDetail($existingDetail, $isPkp);
+        }
+
+        $effectiveIsTaxIncluded = $isPkp && $isTaxIncluded;
+        $rawTaxOption = $options['product_tax'] ?? data_get($detailInput, 'options.product_tax') ?? data_get($detailInput, 'tax_id') ?? data_get($detailInput, 'product_tax');
+        $normalizedTaxId = $isPkp
+            ? $this->normalizeNullableInt($rawTaxOption)
+            : null;
+        $taxRate = $this->resolveTaxRate($normalizedTaxId, $isPkp);
+        $taxRatePercent = $taxRate * 100.0;
+
         $uomSnapshot = [];
+        $enteredQuantity = $quantity;
+        $conversionFactor = 1.0;
+        $exactCanonicalPriceFromConversion = null;
+
         if ($productId > 0) {
             $product = \Modules\Product\Entities\Product::find($productId);
             if ($product) {
-                $detailId = data_get($detailInput, 'options.purchase_detail_id')
-                    ?? data_get($detailInput, 'options.' . \Modules\Purchase\Services\PurchaseMonetaryEditService::DETAIL_ID_OPTION)
-                    ?? data_get($detailInput, 'purchase_detail_id');
-
                 $snapshotData = [];
-                if ($detailId && isset($trustedDetailsMap[(int) $detailId])) {
-                    $existingDetail = $trustedDetailsMap[(int) $detailId];
+                if ($existingDetail !== null) {
                     $existingProductId = is_object($existingDetail) ? (int) $existingDetail->product_id : (int) ($existingDetail['product_id'] ?? 0);
 
                     if ($existingProductId === $productId) {
@@ -165,9 +215,15 @@ class PurchaseNormalizer
                                 'conversion_factor' => is_object($existingDetail) ? $existingDetail->effective_conversion_factor : ($existingDetail['conversion_factor'] ?? 1.0),
                                 'unit_name' => is_object($existingDetail) ? $existingDetail->effective_unit_name : ($existingDetail['unit_name'] ?? 'UNIT'),
                                 'base_unit_name' => is_object($existingDetail) ? $existingDetail->effective_base_unit_name : ($existingDetail['base_unit_name'] ?? 'UNIT'),
-                                'unit_price' => is_object($existingDetail) ? $existingDetail->unit_price : ($existingDetail['unit_price'] ?? null),
-                                'entered_unit_price' => is_object($existingDetail) ? $existingDetail->effective_entered_unit_price : ($existingDetail['entered_unit_price'] ?? null),
                             ];
+
+                            // Only preserve historical unit_price precision when the row was NOT
+                            // explicitly repriced; an explicit price/total edit replaces the old
+                            // monetary snapshot and must bypass stale-price preservation.
+                            if (! $explicitlyEdited && $pricingSource !== PurchaseLinePricingCalculator::INTENT_MANUAL_LINE_TOTAL) {
+                                $snapshotData['unit_price'] = is_object($existingDetail) ? $existingDetail->unit_price : ($existingDetail['unit_price'] ?? null);
+                                $snapshotData['entered_unit_price'] = is_object($existingDetail) ? $existingDetail->effective_entered_unit_price : ($existingDetail['entered_unit_price'] ?? null);
+                            }
                         }
                     }
                 }
@@ -197,21 +253,17 @@ class PurchaseNormalizer
                 );
 
                 $quantity = $convResult->canonicalQuantity;
-                // The canonical (base-unit) price is always server-derived: the entered
-                // price divided by the server-loaded, validated conversion factor. Cart
-                // options are request-controlled, so no client-supplied canonical price
-                // or row total is allowed to displace this value.
+                $enteredQuantity = $convResult->enteredQuantity;
+                $conversionFactor = (float) $convResult->conversionFactor;
+
                 // Canonical (base-unit) cost is established solely from the entered price
                 // and the server-loaded, validated conversion factor -- or, for an
                 // unchanged existing line, from the stored PurchaseDetail via
-                // $snapshotData. Cart options are request-controlled, so no client-supplied
-                // canonical price or row total may steer six-decimal inventory cost: a
-                // near-equivalent hint that reconstructs the same displayed two-decimal
-                // entered price can still shift per-unit cost, which becomes material
-                // across a large canonical quantity.
+                // $snapshotData.
                 if ($convResult->normalizedUnitPrice !== null) {
                     $unitPrice = $convResult->normalizedUnitPrice;
                     $price = $convResult->normalizedUnitPrice;
+                    $exactCanonicalPriceFromConversion = $convResult->normalizedUnitPrice;
                 }
 
                 $uomSnapshot = $convResult->toArray();
@@ -221,7 +273,7 @@ class PurchaseNormalizer
                     $detailInput,
                     $options,
                     $unitPrice,
-                    (float) $convResult->conversionFactor
+                    $conversionFactor
                 );
 
                 $discountType = $discountSemantics['discount_type'];
@@ -248,7 +300,7 @@ class PurchaseNormalizer
                 'purchase_unit_id' => $unitId ? (int) $unitId : null,
                 'product_unit_conversion_id' => $convId ? (int) $convId : null,
                 'quantity' => number_format($quantity, 3, '.', ''),
-                'entered_quantity' => number_format($quantity, 3, '.', ''),
+                'entered_quantity' => number_format($enteredQuantity, 3, '.', ''),
                 'unit_price' => number_format($unitPrice, 6, '.', ''),
                 'entered_unit_price' => number_format($unitPrice, 2, '.', ''),
                 'entered_product_discount_amount' => number_format($rawDiscountInput, 2, '.', ''),
@@ -258,58 +310,151 @@ class PurchaseNormalizer
             ];
         }
 
-        if ($settingId && $pricingSource === 'automatic') {
-            $rawTaxOption = $options['product_tax'] ?? data_get($detailInput, 'options.product_tax') ?? data_get($detailInput, 'tax_id') ?? data_get($detailInput, 'product_tax');
-            $normalizedTaxIdTemp = $isPkp
-                ? $this->normalizeNullableInt($rawTaxOption)
-                : null;
-            $taxRate = $this->resolveTaxRate($normalizedTaxIdTemp, $isPkp);
+        $isDiscountCapped = ! empty($options['is_discount_capped'])
+            || (bool) data_get($detailInput, 'is_discount_capped');
 
-            // Only the server-side cart sets this, and only for a row it just
-            // recalculated. Absent/false means the supplied total is a stored
-            // value being carried through a load/save and must be preserved.
-            $recalcRequired = (bool) (
-                $options[\App\Support\RowTotalRoundingCalculator::RECALC_FLAG]
-                    ?? data_get($detailInput, \App\Support\RowTotalRoundingCalculator::RECALC_FLAG)
-                    ?? false
+        // Explicit manual_line_total intent: committed total is authoritative; derive
+        // entered price, canonical price, discount snapshots, DPP, and tax together.
+        if ($pricingSource === PurchaseLinePricingCalculator::INTENT_MANUAL_LINE_TOTAL) {
+            $manualTotal = data_get($detailInput, 'manual_line_total')
+                ?? ($options['manual_line_total'] ?? null)
+                ?? ($options['sub_total'] ?? null)
+                ?? data_get($detailInput, 'sub_total');
+
+            if ($manualTotal === null) {
+                $manualTotal = $this->resolveIncomingSubTotal($detailInput, $options, $price, $quantity, $discountAmount);
+            }
+
+            $calcResult = $this->pricingCalculator()->calculateFromLineTotal(
+                enteredQuantity: $enteredQuantity > 0 ? $enteredQuantity : max(0.001, $quantity),
+                manualLineTotal: (float) $manualTotal,
+                conversionFactor: $conversionFactor,
+                discountType: $discountType,
+                enteredDiscountInput: $rawDiscountInput,
+                taxRatePercent: $taxRatePercent,
+                isTaxIncluded: $effectiveIsTaxIncluded,
             );
 
+            $uomSnapshot['entered_unit_price'] = number_format($calcResult->enteredUnitPrice, 2, '.', '');
+            $uomSnapshot['unit_price'] = number_format($calcResult->canonicalUnitPrice, 6, '.', '');
+            $uomSnapshot['entered_product_discount_amount'] = number_format($calcResult->enteredDiscountInput, 2, '.', '');
+
+            return array_merge([
+                'product_id' => $productId,
+                'product_name' => (string) (data_get($detailInput, 'name') ?? data_get($detailInput, 'product_name') ?? ''),
+                'product_code' => (string) ($options['code'] ?? data_get($detailInput, 'product_code') ?? ''),
+                'quantity' => $quantity,
+                'unit_price' => $calcResult->canonicalUnitPrice,
+                'price' => $calcResult->canonicalUnitPrice,
+                'product_discount_type' => $calcResult->discountType,
+                'product_discount_amount' => $calcResult->canonicalDiscountAmount,
+                'sub_total' => $calcResult->subTotal,
+                'product_tax_amount' => $isPkp ? $calcResult->productTaxAmount : 0.0,
+                'tax_id' => $normalizedTaxId,
+                'sub_total_before_tax' => $calcResult->subTotalBeforeTax,
+                'pricing_source' => PurchaseLinePricingCalculator::INTENT_MANUAL_LINE_TOTAL,
+            ], $uomSnapshot);
+        }
+
+        // Explicit manual_unit_price intent: entered unit price is authoritative;
+        // always derive subtotal, DPP, tax, and canonical price, ignoring any
+        // contradictory supplied subtotal.
+        if ($pricingSource === PurchaseLinePricingCalculator::INTENT_MANUAL_UNIT_PRICE) {
+            $authoritativeEnteredPrice = data_get($detailInput, 'entered_unit_price')
+                ?? ($options['entered_unit_price'] ?? null)
+                ?? (data_get($detailInput, 'price') !== null || data_get($detailInput, 'unit_price') !== null
+                    ? data_get($detailInput, 'unit_price', data_get($detailInput, 'price'))
+                    : ($options['unit_price'] ?? $unitPrice));
+
+            $calcResult = $this->pricingCalculator()->calculateFromUnitPrice(
+                enteredQuantity: $enteredQuantity > 0 ? $enteredQuantity : max(0.001, $quantity),
+                enteredUnitPrice: (float) $authoritativeEnteredPrice,
+                conversionFactor: $conversionFactor,
+                discountType: $discountType,
+                enteredDiscountInput: $rawDiscountInput,
+                taxRatePercent: $taxRatePercent,
+                isTaxIncluded: $effectiveIsTaxIncluded,
+                pricingSource: PurchaseLinePricingCalculator::INTENT_MANUAL_UNIT_PRICE,
+                isDiscountCapped: $isDiscountCapped,
+                exactCanonicalUnitPrice: $exactCanonicalPriceFromConversion,
+            );
+
+            $uomSnapshot['entered_unit_price'] = number_format($calcResult->enteredUnitPrice, 2, '.', '');
+            $uomSnapshot['unit_price'] = number_format($calcResult->canonicalUnitPrice, 6, '.', '');
+            $uomSnapshot['entered_product_discount_amount'] = number_format($calcResult->enteredDiscountInput, 2, '.', '');
+
+            return array_merge([
+                'product_id' => $productId,
+                'product_name' => (string) (data_get($detailInput, 'name') ?? data_get($detailInput, 'product_name') ?? ''),
+                'product_code' => (string) ($options['code'] ?? data_get($detailInput, 'product_code') ?? ''),
+                'quantity' => $quantity,
+                'unit_price' => $calcResult->canonicalUnitPrice,
+                'price' => $calcResult->canonicalUnitPrice,
+                'product_discount_type' => $calcResult->discountType,
+                'product_discount_amount' => $calcResult->canonicalDiscountAmount,
+                'sub_total' => $calcResult->subTotal,
+                'product_tax_amount' => $isPkp ? $calcResult->productTaxAmount : 0.0,
+                'tax_id' => $normalizedTaxId,
+                'sub_total_before_tax' => $calcResult->subTotalBeforeTax,
+                'pricing_source' => PurchaseLinePricingCalculator::INTENT_MANUAL_UNIT_PRICE,
+            ], $uomSnapshot);
+        }
+
+        if ($settingId && $pricingSource === PurchaseLinePricingCalculator::INTENT_AUTOMATIC) {
             $suppliedSubTotal = array_key_exists('sub_total', $options)
                 ? $this->toFloat($options['sub_total'])
                 : (data_get($detailInput, 'sub_total') !== null ? $this->toFloat(data_get($detailInput, 'sub_total')) : null);
 
-            if (! $recalcRequired && $suppliedSubTotal !== null) {
+            if (! $recalcRequired && ! $explicitlyEdited && $suppliedSubTotal !== null) {
                 $roundedSubTotal = $this->roundMoney($suppliedSubTotal);
+                if ($taxRate > 0 && $roundedSubTotal > 0) {
+                    $allocated = $this->pricingCalculator()->allocateTax(
+                        \Brick\Math\BigDecimal::of((string) $roundedSubTotal),
+                        \Brick\Math\BigDecimal::of((string) $taxRatePercent)
+                    );
+                    $incomingTaxAmount = $allocated['product_tax_amount']->toFloat();
+                    $subTotalBeforeTax = $allocated['sub_total_before_tax']->toFloat();
+                } else {
+                    $incomingTaxAmount = 0.0;
+                    $subTotalBeforeTax = $roundedSubTotal;
+                }
+                $incomingSubTotal = $roundedSubTotal;
             } else {
-                $rawNetUnitPrice = max($unitPrice - $discountAmount, 0);
-                // A tax-inclusive unit price already carries the tax, so the row
-                // total is the price itself; only a tax-exclusive price is grossed up.
-                $rawSubTotal = $isTaxIncluded
-                    ? $rawNetUnitPrice * $quantity
-                    : $rawNetUnitPrice * $quantity * (1 + $taxRate);
-                // Purchase totals are exact: no configured rounding increment is
-                // applied, only ordinary two-decimal currency precision. Sales and
-                // POS keep their own increment behavior.
-                $roundedSubTotal = $this->roundMoney($rawSubTotal);
-            }
+                $authoritativeEnteredPrice = data_get($detailInput, 'entered_unit_price')
+                    ?? ($options['entered_unit_price'] ?? null)
+                    ?? (data_get($detailInput, 'price') !== null || data_get($detailInput, 'unit_price') !== null
+                        ? data_get($detailInput, 'unit_price', data_get($detailInput, 'price'))
+                        : ($options['unit_price'] ?? $unitPrice));
 
-            if ($taxRate > 0 && $roundedSubTotal > 0) {
-                $incomingTaxAmount = round($roundedSubTotal - ($roundedSubTotal / (1 + $taxRate)), 2);
-                $subTotalBeforeTax = round($roundedSubTotal - $incomingTaxAmount, 2);
-            } else {
-                $incomingTaxAmount = 0.0;
-                $subTotalBeforeTax = $roundedSubTotal;
+                $calcResult = $this->pricingCalculator()->calculateFromUnitPrice(
+                    enteredQuantity: $enteredQuantity > 0 ? $enteredQuantity : max(0.001, $quantity),
+                    enteredUnitPrice: (float) $authoritativeEnteredPrice,
+                    conversionFactor: $conversionFactor,
+                    discountType: $discountType,
+                    enteredDiscountInput: $rawDiscountInput,
+                    taxRatePercent: $taxRatePercent,
+                    isTaxIncluded: $effectiveIsTaxIncluded,
+                    pricingSource: PurchaseLinePricingCalculator::INTENT_AUTOMATIC,
+                    isDiscountCapped: $isDiscountCapped,
+                    exactCanonicalUnitPrice: $exactCanonicalPriceFromConversion,
+                );
+
+                $incomingSubTotal = $calcResult->subTotal;
+                $subTotalBeforeTax = $calcResult->subTotalBeforeTax;
+                $incomingTaxAmount = $calcResult->productTaxAmount;
+                $unitPrice = $calcResult->canonicalUnitPrice;
+                $price = $calcResult->canonicalUnitPrice;
+                $discountAmount = $calcResult->canonicalDiscountAmount;
+                $uomSnapshot['entered_unit_price'] = number_format($calcResult->enteredUnitPrice, 2, '.', '');
+                $uomSnapshot['unit_price'] = number_format($calcResult->canonicalUnitPrice, 6, '.', '');
+                $uomSnapshot['entered_product_discount_amount'] = number_format($calcResult->enteredDiscountInput, 2, '.', '');
             }
-            $incomingSubTotal = $roundedSubTotal;
         } else {
             $incomingSubTotal = $this->resolveIncomingSubTotal($detailInput, $options, $price, $quantity, $discountAmount);
             $incomingTaxAmount = $this->resolveIncomingTaxAmount($detailInput, $options, $incomingSubTotal);
             $subTotalBeforeTax = $this->resolveSubTotalBeforeTax($detailInput, $options, $incomingSubTotal, $incomingTaxAmount, $price, $quantity, $discountAmount);
         }
 
-        $normalizedTaxId = $isPkp
-            ? $this->normalizeNullableInt($options['product_tax'] ?? data_get($detailInput, 'tax_id'))
-            : null;
         $normalizedTaxAmount = $isPkp ? $this->roundMoney($incomingTaxAmount) : 0.0;
         // A non-PKP business stores no tax, so the authoritative row total there is
         // the tax-stripped DPP rather than the tax-inclusive amount.
@@ -318,7 +463,7 @@ class PurchaseNormalizer
             : $this->roundMoney($subTotalBeforeTax);
 
         return array_merge([
-            'product_id' => (int) (data_get($detailInput, 'id') ?? data_get($detailInput, 'product_id') ?? 0),
+            'product_id' => $productId,
             'product_name' => (string) (data_get($detailInput, 'name') ?? data_get($detailInput, 'product_name') ?? ''),
             'product_code' => (string) ($options['code'] ?? data_get($detailInput, 'product_code') ?? ''),
             'quantity' => $quantity,
@@ -335,6 +480,195 @@ class PurchaseNormalizer
             'sub_total_before_tax' => $this->roundMoney($subTotalBeforeTax),
             'pricing_source' => $pricingSource,
         ], $uomSnapshot);
+    }
+
+    /**
+     * Determine whether a submitted detail row matches its persisted baseline without
+     * any explicit monetary, quantity, UOM, discount, or tax change.
+     */
+    private function isUnchangedHistoricalRow(
+        mixed $existingDetail,
+        mixed $detailInput,
+        array $options,
+        int $productId,
+        mixed $convId,
+        mixed $unitId,
+        bool $isPkp
+    ): bool {
+        $existingProductId = is_object($existingDetail)
+            ? (int) $existingDetail->product_id
+            : (int) ($existingDetail['product_id'] ?? 0);
+        if ($existingProductId !== $productId) {
+            return false;
+        }
+
+        $storedConvId = is_object($existingDetail)
+            ? ($existingDetail->product_unit_conversion_id ? (int) $existingDetail->product_unit_conversion_id : null)
+            : (! empty($existingDetail['product_unit_conversion_id']) ? (int) $existingDetail['product_unit_conversion_id'] : null);
+        $storedUnitId = is_object($existingDetail)
+            ? ($existingDetail->purchase_unit_id ? (int) $existingDetail->purchase_unit_id : null)
+            : (! empty($existingDetail['purchase_unit_id']) ? (int) $existingDetail['purchase_unit_id'] : null);
+
+        $parsedConvId = $convId ? (int) $convId : null;
+        $parsedUnitId = $unitId ? (int) $unitId : null;
+        if ($parsedConvId !== $storedConvId || ($parsedUnitId !== null && $parsedUnitId !== $storedUnitId)) {
+            return false;
+        }
+
+        $storedEnteredQty = (float) (is_object($existingDetail)
+            ? $existingDetail->effective_entered_quantity
+            : ($existingDetail['entered_quantity'] ?? $existingDetail['quantity'] ?? 0));
+        $storedCanonicalQty = (float) (is_object($existingDetail)
+            ? $existingDetail->quantity
+            : ($existingDetail['quantity'] ?? 0));
+        $submittedQty = (float) (data_get($detailInput, 'entered_quantity')
+            ?? ($options['entered_quantity'] ?? null)
+            ?? data_get($detailInput, 'qty')
+            ?? data_get($detailInput, 'quantity')
+            ?? 0);
+        if (round($submittedQty, 3) !== round($storedEnteredQty, 3) && round($submittedQty, 3) !== round($storedCanonicalQty, 3)) {
+            return false;
+        }
+
+        $storedEnteredPrice = (float) (is_object($existingDetail)
+            ? $existingDetail->effective_entered_unit_price
+            : ($existingDetail['entered_unit_price'] ?? $existingDetail['unit_price'] ?? 0));
+        $storedCanonicalPrice = (float) (is_object($existingDetail)
+            ? $existingDetail->unit_price
+            : ($existingDetail['unit_price'] ?? 0));
+        $submittedPriceRaw = data_get($detailInput, 'entered_unit_price')
+            ?? ($options['entered_unit_price'] ?? null)
+            ?? data_get($detailInput, 'price')
+            ?? data_get($detailInput, 'unit_price')
+            ?? ($options['unit_price'] ?? null);
+        if ($submittedPriceRaw !== null && is_numeric($submittedPriceRaw)) {
+            $submittedPrice = (float) $submittedPriceRaw;
+            $matchesEntered = abs($submittedPrice - $storedEnteredPrice) < 0.005;
+            $matchesCanonical = abs($submittedPrice - $storedCanonicalPrice) < 0.000001;
+            if (! $matchesEntered && ! $matchesCanonical) {
+                return false;
+            }
+        }
+
+        $storedSubTotal = round((float) (is_object($existingDetail)
+            ? $existingDetail->sub_total
+            : ($existingDetail['sub_total'] ?? 0)), 2);
+        $submittedSubTotalRaw = $options['sub_total'] ?? data_get($detailInput, 'sub_total');
+        if ($submittedSubTotalRaw !== null && is_numeric($submittedSubTotalRaw)) {
+            if (round((float) $submittedSubTotalRaw, 2) !== $storedSubTotal) {
+                return false;
+            }
+        }
+
+        $storedTaxId = is_object($existingDetail)
+            ? ($existingDetail->tax_id ? (int) $existingDetail->tax_id : null)
+            : (! empty($existingDetail['tax_id']) ? (int) $existingDetail['tax_id'] : null);
+        $submittedTaxId = $this->normalizeNullableInt($options['product_tax'] ?? data_get($detailInput, 'tax_id'));
+        if ($submittedTaxId !== $storedTaxId) {
+            return false;
+        }
+
+        $storedTaxAmount = round((float) (is_object($existingDetail)
+            ? ($existingDetail->product_tax_amount ?? 0)
+            : ($existingDetail['product_tax_amount'] ?? 0)), 2);
+        $submittedTaxAmountRaw = $options['product_tax_amount'] ?? data_get($detailInput, 'product_tax_amount');
+        if ($submittedTaxAmountRaw !== null && is_numeric($submittedTaxAmountRaw)) {
+            if (round((float) $submittedTaxAmountRaw, 2) !== $storedTaxAmount) {
+                return false;
+            }
+        }
+
+        $storedDiscountType = strtolower((string) (is_object($existingDetail)
+            ? ($existingDetail->product_discount_type ?? 'fixed')
+            : ($existingDetail['product_discount_type'] ?? 'fixed')));
+        $submittedDiscountType = strtolower((string) (
+            $options['product_discount_type']
+            ?? data_get($detailInput, 'discount_type')
+            ?? data_get($detailInput, 'product_discount_type')
+            ?? $storedDiscountType
+        ));
+        if ($submittedDiscountType !== $storedDiscountType) {
+            return false;
+        }
+
+        $storedEnteredDiscount = is_object($existingDetail) && method_exists($existingDetail, 'resolveEnteredDiscountInput')
+            ? round((float) $existingDetail->resolveEnteredDiscountInput(), 2)
+            : round((float) ($existingDetail['entered_product_discount_amount'] ?? $existingDetail['product_discount_amount'] ?? 0), 2);
+        $submittedDiscountRaw = data_get($detailInput, 'entered_product_discount_amount')
+            ?? ($options['entered_product_discount_amount'] ?? null)
+            ?? ($options['product_discount_input'] ?? null)
+            ?? ($options['product_discount'] ?? null)
+            ?? data_get($detailInput, 'discount');
+        if ($submittedDiscountRaw !== null && is_numeric($submittedDiscountRaw)) {
+            $storedCanonicalDiscount = round((float) (is_object($existingDetail)
+                ? ($existingDetail->product_discount_amount ?? 0)
+                : ($existingDetail['product_discount_amount'] ?? 0)), 2);
+            $submittedDiscount = round((float) $submittedDiscountRaw, 2);
+            if ($submittedDiscount !== $storedEnteredDiscount && $submittedDiscount !== $storedCanonicalDiscount) {
+                return false;
+            }
+        }
+
+        $storedPricingSource = strtolower((string) (is_object($existingDetail)
+            ? ($existingDetail->pricing_source ?? 'manual')
+            : ($existingDetail['pricing_source'] ?? 'manual')));
+        $submittedPricingSource = strtolower((string) ($options['pricing_source'] ?? data_get($detailInput, 'pricing_source') ?? $storedPricingSource));
+        if ($submittedPricingSource !== $storedPricingSource) {
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
+     * Build the normalized output for an unchanged historical PurchaseDetail without
+     * rewriting pre-existing mismatches, null snapshots, stored tax/totals, or
+     * high-precision snapshots.
+     *
+     * @return array<string, mixed>
+     */
+    private function buildUnchangedHistoricalDetail(mixed $existingDetail, bool $isPkp): array
+    {
+        $storedSubTotal = round((float) (is_object($existingDetail) ? $existingDetail->sub_total : ($existingDetail['sub_total'] ?? 0)), 2);
+        $storedTax = round((float) (is_object($existingDetail) ? ($existingDetail->product_tax_amount ?? 0) : ($existingDetail['product_tax_amount'] ?? 0)), 2);
+        $subTotalBeforeTax = round($storedSubTotal - $storedTax, 2);
+
+        $storedTaxId = is_object($existingDetail)
+            ? ($existingDetail->tax_id ? (int) $existingDetail->tax_id : null)
+            : (! empty($existingDetail['tax_id']) ? (int) $existingDetail['tax_id'] : null);
+
+        $rawEnteredQty = is_object($existingDetail) ? $existingDetail->entered_quantity : ($existingDetail['entered_quantity'] ?? null);
+        $canonicalQty = (float) (is_object($existingDetail) ? $existingDetail->quantity : ($existingDetail['quantity'] ?? 0));
+        $rawEnteredUnitPrice = is_object($existingDetail) ? $existingDetail->entered_unit_price : ($existingDetail['entered_unit_price'] ?? null);
+        $rawEnteredDiscount = is_object($existingDetail) ? $existingDetail->entered_product_discount_amount : ($existingDetail['entered_product_discount_amount'] ?? null);
+        $canonicalUnitPrice = (float) (is_object($existingDetail) ? $existingDetail->unit_price : ($existingDetail['unit_price'] ?? 0));
+        $canonicalPrice = (float) (is_object($existingDetail) ? $existingDetail->price : ($existingDetail['price'] ?? $canonicalUnitPrice));
+        $conversionFactor = (float) (is_object($existingDetail) ? $existingDetail->effective_conversion_factor : ($existingDetail['conversion_factor'] ?? 1.0));
+
+        return [
+            '_unchanged_historical' => true,
+            'product_id' => (int) (is_object($existingDetail) ? $existingDetail->product_id : ($existingDetail['product_id'] ?? 0)),
+            'product_name' => (string) (is_object($existingDetail) ? $existingDetail->product_name : ($existingDetail['product_name'] ?? '')),
+            'product_code' => (string) (is_object($existingDetail) ? $existingDetail->product_code : ($existingDetail['product_code'] ?? '')),
+            'quantity' => number_format($canonicalQty, 3, '.', ''),
+            'entered_quantity' => $rawEnteredQty !== null ? number_format((float) $rawEnteredQty, 3, '.', '') : null,
+            'unit_price' => number_format($canonicalUnitPrice, 6, '.', ''),
+            'price' => $this->roundCanonicalPrice($canonicalPrice),
+            'entered_unit_price' => $rawEnteredUnitPrice !== null ? number_format((float) $rawEnteredUnitPrice, 2, '.', '') : null,
+            'product_discount_type' => strtolower((string) (is_object($existingDetail) ? ($existingDetail->product_discount_type ?? 'fixed') : ($existingDetail['product_discount_type'] ?? 'fixed'))),
+            'product_discount_amount' => $this->roundMoney((float) (is_object($existingDetail) ? ($existingDetail->product_discount_amount ?? 0) : ($existingDetail['product_discount_amount'] ?? 0))),
+            'entered_product_discount_amount' => $rawEnteredDiscount !== null ? number_format((float) $rawEnteredDiscount, 2, '.', '') : null,
+            'sub_total' => $storedSubTotal,
+            'product_tax_amount' => $storedTax,
+            'tax_id' => $storedTaxId,
+            'sub_total_before_tax' => $subTotalBeforeTax,
+            'pricing_source' => strtolower((string) (is_object($existingDetail) ? ($existingDetail->pricing_source ?? 'manual') : ($existingDetail['pricing_source'] ?? 'manual'))),
+            'purchase_unit_id' => is_object($existingDetail) ? ($existingDetail->purchase_unit_id ? (int) $existingDetail->purchase_unit_id : null) : (! empty($existingDetail['purchase_unit_id']) ? (int) $existingDetail['purchase_unit_id'] : null),
+            'product_unit_conversion_id' => is_object($existingDetail) ? ($existingDetail->product_unit_conversion_id ? (int) $existingDetail->product_unit_conversion_id : null) : (! empty($existingDetail['product_unit_conversion_id']) ? (int) $existingDetail['product_unit_conversion_id'] : null),
+            'conversion_factor' => number_format($conversionFactor, 6, '.', ''),
+            'unit_name' => (string) (is_object($existingDetail) ? $existingDetail->effective_unit_name : ($existingDetail['unit_name'] ?? 'UNIT')),
+            'base_unit_name' => (string) (is_object($existingDetail) ? $existingDetail->effective_base_unit_name : ($existingDetail['base_unit_name'] ?? 'UNIT')),
+        ];
     }
 
     /**

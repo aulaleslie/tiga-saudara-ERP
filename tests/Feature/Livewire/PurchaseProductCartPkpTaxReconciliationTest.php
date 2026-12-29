@@ -199,7 +199,7 @@ class PurchaseProductCartPkpTaxReconciliationTest extends TestCase
 
         $this->assertNotNull($cartItem);
         $this->assertSame($explicitTax->id, (int) $cartItem->options->product_tax);
-        $this->assertEqualsWithDelta(99.0991, (float) $cartItem->options->product_tax_amount, 0.0001);
+        $this->assertEqualsWithDelta(99.10, (float) $cartItem->options->product_tax_amount, 0.001);
         $this->assertSame(1000.0, (float) $cartItem->options->sub_total);
         $this->assertEqualsWithDelta(900.90, (float) $cartItem->options->sub_total_before_tax, 0.001);
     }

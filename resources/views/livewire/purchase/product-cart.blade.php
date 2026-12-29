@@ -1,4 +1,4 @@
-<div>
+<div data-purchase-cart-root data-cart-revision="{{ $cartRevision }}">
     <div>
         @if (session()->has('message'))
             <div class="alert alert-warning alert-dismissible fade show" role="alert">
@@ -73,20 +73,32 @@
                                 </span>
                             </td>
 
-                            <td x-data="{ open: false }" class="align-middle text-right">
+                            @php
+                                $cartLineId = (string) ($cart_item->options->cart_line_id ?? $cart_item->rowId);
+                                $hasPriceError = $errors->has('unit_price.' . $cart_item->rowId);
+                                $hasLineTotalError = $errors->has('line_total.' . $cart_item->rowId);
+                            @endphp
+                            <td x-data="{ open: @js($hasPriceError), committing: false }" class="align-middle text-right">
                                 <span x-show="!open"
-                                      @click="open = true">{{ format_currency($cart_item->price) }}</span>
+                                      @click="open = true; $nextTick(() => { const input = $el.nextElementSibling.querySelector('input'); if (input) { input.focus(); input.select(); } })"
+                                      style="cursor: pointer;">{{ format_currency($cart_item->price) }}</span>
 
                                 <!-- Editable input field -->
-                                <div x-show="open" @click.away="open = false">
+                                <div x-show="open" @click.away="if (!@js($hasPriceError) && !committing) open = false">
                                     <input
+                                        wire:key="purchase-unit-price-input-{{ $cart_item->rowId }}"
                                         wire:model.defer="unit_price.{{ $cart_item->rowId }}"
-                                        style="min-width: 40px; max-width: 90px;"
+                                        style="min-width: 40px; max-width: 110px;"
                                         type="text"
-                                        class="form-control text-right"
-                                        @keydown.enter="open = false"
-                                        wire:blur="updatePrice('{{ $cart_item->rowId }}', {{ $cart_item->id }})"
+                                        class="form-control text-right @if($hasPriceError) is-invalid @endif"
+                                        @input="if ($event.target.dataset.initializing === '1') return; window.purchaseCartCommitCoordinator?.recordPendingEdit({ lineId: '{{ $cartLineId }}', rowId: '{{ $cart_item->rowId }}', productId: {{ (int) $cart_item->id }}, field: 'unit_price', value: $event.target.value })"
+                                        @keydown.enter.prevent="(async () => { if (committing) return; if (!window.purchaseCartCommitCoordinator?.hasPendingEdit('{{ $cartLineId }}', 'unit_price')) { if (!@js($hasPriceError)) open = false; return; } committing = true; try { const res = await window.purchaseCartCommitCoordinator?.commitFieldOnInteraction({ lineId: '{{ $cartLineId }}', rowId: '{{ $cart_item->rowId }}', productId: {{ (int) $cart_item->id }}, field: 'unit_price', value: $event.target.value }); if (!res || res.ok) open = false; } finally { committing = false; } })()"
+                                        @keydown.tab="(async () => { if (committing) return; if (!window.purchaseCartCommitCoordinator?.hasPendingEdit('{{ $cartLineId }}', 'unit_price')) { if (!@js($hasPriceError)) open = false; return; } committing = true; try { const res = await window.purchaseCartCommitCoordinator?.commitFieldOnInteraction({ lineId: '{{ $cartLineId }}', rowId: '{{ $cart_item->rowId }}', productId: {{ (int) $cart_item->id }}, field: 'unit_price', value: $event.target.value }); if (!res || res.ok) open = false; } finally { committing = false; } })()"
+                                        @blur="(async () => { if (!open || committing || !window.purchaseCartCommitCoordinator?.hasPendingEdit('{{ $cartLineId }}', 'unit_price')) return; committing = true; try { const res = await window.purchaseCartCommitCoordinator?.commitFieldOnInteraction({ lineId: '{{ $cartLineId }}', rowId: '{{ $cart_item->rowId }}', productId: {{ (int) $cart_item->id }}, field: 'unit_price', value: $event.target.value }); if (!res || res.ok) open = false; } finally { committing = false; } })()"
                                     >
+                                    @error('unit_price.' . $cart_item->rowId)
+                                        <div class="invalid-feedback d-block text-right">{{ $message }}</div>
+                                    @enderror
                                 </div>
                             </td>
 
@@ -217,22 +229,27 @@
                             </td>
                             @endif
 
-                            <td x-data="{ open: false }" class="align-middle text-right">
+                            <td x-data="{ open: @js($hasLineTotalError), committing: false }" class="align-middle text-right">
                                 <span x-show="!open"
-                                      @click="open = true; $nextTick(() => { const input = $el.nextElementSibling.querySelector('input'); input.value = '{{ $cart_item->options->sub_total }}'; input.dispatchEvent(new Event('input')); })"
+                                      @click="open = true; $nextTick(() => { const input = $el.nextElementSibling.querySelector('input'); if (!input) return; if (!window.purchaseCartCommitCoordinator?.hasPendingEdit('{{ $cartLineId }}', 'line_total')) { input.dataset.initializing = '1'; input.value = '{{ $cart_item->options->sub_total }}'; input.dispatchEvent(new Event('input')); delete input.dataset.initializing; } input.focus(); input.select(); })"
                                       style="cursor: pointer;">{{ format_currency($cart_item->options->sub_total) }}</span>
 
-                                <div x-show="open" @click.away="open = false">
+                                <div x-show="open" @click.away="if (!@js($hasLineTotalError) && !committing) open = false">
                                     <input
                                         wire:key="purchase-line-total-input-{{ $cart_item->rowId }}"
                                         wire:model.defer="line_total.{{ $cart_item->rowId }}"
                                         :value="open ? '{{ $cart_item->options->sub_total }}' : ''"
                                         style="min-width: 60px; max-width: 110px;"
                                         type="text"
-                                        class="form-control text-right"
-                                        @keydown.enter="open = false"
-                                        wire:blur="updateLineTotal('{{ $cart_item->rowId }}', '{{ $cart_item->id }}')"
+                                        class="form-control text-right @if($hasLineTotalError) is-invalid @endif"
+                                        @input="if ($event.target.dataset.initializing === '1') return; window.purchaseCartCommitCoordinator?.recordPendingEdit({ lineId: '{{ $cartLineId }}', rowId: '{{ $cart_item->rowId }}', productId: {{ (int) $cart_item->id }}, field: 'line_total', value: $event.target.value })"
+                                        @keydown.enter.prevent="(async () => { if (committing) return; if (!window.purchaseCartCommitCoordinator?.hasPendingEdit('{{ $cartLineId }}', 'line_total')) { if (!@js($hasLineTotalError)) open = false; return; } committing = true; try { const res = await window.purchaseCartCommitCoordinator?.commitFieldOnInteraction({ lineId: '{{ $cartLineId }}', rowId: '{{ $cart_item->rowId }}', productId: {{ (int) $cart_item->id }}, field: 'line_total', value: $event.target.value }); if (!res || res.ok) open = false; } finally { committing = false; } })()"
+                                        @keydown.tab="(async () => { if (committing) return; if (!window.purchaseCartCommitCoordinator?.hasPendingEdit('{{ $cartLineId }}', 'line_total')) { if (!@js($hasLineTotalError)) open = false; return; } committing = true; try { const res = await window.purchaseCartCommitCoordinator?.commitFieldOnInteraction({ lineId: '{{ $cartLineId }}', rowId: '{{ $cart_item->rowId }}', productId: {{ (int) $cart_item->id }}, field: 'line_total', value: $event.target.value }); if (!res || res.ok) open = false; } finally { committing = false; } })()"
+                                        @blur="(async () => { if (!open || committing || !window.purchaseCartCommitCoordinator?.hasPendingEdit('{{ $cartLineId }}', 'line_total')) return; committing = true; try { const res = await window.purchaseCartCommitCoordinator?.commitFieldOnInteraction({ lineId: '{{ $cartLineId }}', rowId: '{{ $cart_item->rowId }}', productId: {{ (int) $cart_item->id }}, field: 'line_total', value: $event.target.value }); if (!res || res.ok) open = false; } finally { committing = false; } })()"
                                     >
+                                    @error('line_total.' . $cart_item->rowId)
+                                        <div class="invalid-feedback d-block text-right">{{ $message }}</div>
+                                    @enderror
                                 </div>
                             </td>
 

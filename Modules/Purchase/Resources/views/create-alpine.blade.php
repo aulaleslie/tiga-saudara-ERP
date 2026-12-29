@@ -414,6 +414,10 @@ function purchaseForm() {
                     formData.append(`cart[${index}][discount_type]`, item.discount_type);
                     formData.append(`cart[${index}][discount]`, item.discount);
                     formData.append(`cart[${index}][tax_id]`, item.tax_id || '');
+                    formData.append(`cart[${index}][pricing_intent]`, item.pricing_intent || 'automatic');
+                    if (item.pricing_intent === 'manual_line_total' && item.manual_line_total !== null && item.manual_line_total !== undefined) {
+                        formData.append(`cart[${index}][manual_line_total]`, item.manual_line_total);
+                    }
                 });
 
                 const response = await fetch('{{ route('purchases.store') }}', {

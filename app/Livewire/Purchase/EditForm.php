@@ -470,26 +470,26 @@ class EditForm extends Component
     public function restoreCart(): void
     {
         Cart::instance('purchase')->destroy();
+        session()->put(ProductCart::revisionSessionKey('purchase'), 1);
         $cart = Cart::instance('purchase');
         $isPkp = $this->isPkpEnabled();
 
         foreach ($this->purchase->purchaseDetails as $detail) {
             // Edit-load hydration: stored monetary values are authoritative. Never
-            // recompute the line total from price x quantity here.
-            // A non-PKP context discards any stored tax, so the authoritative total
-            // there is the stored DPP rather than the tax-inclusive total.
-            $storedTax = $isPkp ? round((float) ($detail->product_tax_amount ?? 0), 2) : 0.0;
-            $storedTotal = $isPkp
-                ? round((float) $detail->sub_total, 2)
-                : round((float) $detail->sub_total - (float) ($detail->product_tax_amount ?? 0), 2);
+            // recompute totals or strip historical tax on read; untouched rows must
+            // preserve their exact persisted monetary values through save.
+            $storedTax = round((float) ($detail->product_tax_amount ?? 0), 2);
+            $storedTotal = round((float) $detail->sub_total, 2);
             $storedDpp = round($storedTotal - $storedTax, 2);
-            $productTax = $isPkp ? $detail->tax_id : null;
+            $productTax = $detail->tax_id;
 
             $discountType = strtolower((string) ($detail->product_discount_type ?? 'fixed'));
             $discountInput = $detail->resolveEnteredDiscountInput();
             $enteredCurrencyDiscount = $detail->resolveEnteredCurrencyDiscount();
 
             $cartOptions = [
+                // Immutable cart-line identity independent of Gloudemans' options hash.
+                ProductCart::CART_LINE_ID_OPTION => (string) \Illuminate\Support\Str::uuid(),
                 // Stable identity of the persisted row. Product ID cannot serve
                 // this purpose: a document may hold several lines per product.
                 PurchaseMonetaryEditService::DETAIL_ID_OPTION => $detail->id,
@@ -567,8 +567,21 @@ class EditForm extends Component
     /**
      * @throws Throwable
      */
-    public function submit(?string $supplierId = null, ?string $paymentTermId = null)
+    public function submit(?string $supplierId = null, ?string $paymentTermId = null, ?int $expectedCartRevision = null)
     {
+        if ($expectedCartRevision !== null) {
+            $currentRevision = (int) session(ProductCart::revisionSessionKey('purchase'), 0);
+            if ($currentRevision <= 0 || $expectedCartRevision !== $currentRevision) {
+                $this->purchaseSubmitWarning('purchase.submit.cart_revision_mismatch', [
+                    'expected_cart_revision' => $expectedCartRevision,
+                    'current_cart_revision' => $currentRevision,
+                ]);
+                $this->dispatch('notify', ['type' => 'error', 'message' => 'Keranjang berubah saat menyimpan. Silakan periksa nilai terbaru dan klik Simpan lagi.']);
+                throw ValidationException::withMessages([
+                    'cart' => 'Keranjang berubah saat menyimpan. Silakan periksa nilai terbaru dan klik Simpan lagi.',
+                ]);
+            }
+        }
         $rawSupplierArg = $supplierId;
         $rawPaymentTermArg = $paymentTermId;
         $parsedSupplierArg = $this->normalizeSupplierId($supplierId);

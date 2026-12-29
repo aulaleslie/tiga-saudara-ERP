@@ -67,6 +67,7 @@ class CreateForm extends Component
         $this->tax_ref_no = null;
         // Ensure a fresh cart when starting a new purchase
         Cart::instance('purchase')->destroy();
+        session()->put(ProductCart::revisionSessionKey('purchase'), 1);
 
         $this->syncPaymentTermAndDueDate($this->resolveDefaultPaymentTermId());
 
@@ -772,6 +773,7 @@ class CreateForm extends Component
                 'price' => $unitIntent['entered_unit_price'],
                 'weight' => 1,
                 'options' => [
+                    ProductCart::CART_LINE_ID_OPTION => (string) \Illuminate\Support\Str::uuid(),
                     'product_discount' => $entered_product_discount_currency,
                     'product_discount_input' => $unitIntent['entered_product_discount_amount'],
                     'product_discount_type' => $discountType,
@@ -892,8 +894,21 @@ class CreateForm extends Component
     /**
      * @throws Throwable
      */
-    public function submit(?string $supplierId = null, ?string $paymentTermId = null)
+    public function submit(?string $supplierId = null, ?string $paymentTermId = null, ?int $expectedCartRevision = null)
     {
+        if ($expectedCartRevision !== null) {
+            $currentRevision = (int) session(ProductCart::revisionSessionKey('purchase'), 0);
+            if ($currentRevision <= 0 || $expectedCartRevision !== $currentRevision) {
+                $this->purchaseSubmitWarning('purchase.submit.cart_revision_mismatch', [
+                    'expected_cart_revision' => $expectedCartRevision,
+                    'current_cart_revision' => $currentRevision,
+                ]);
+                $this->dispatch('notify', ['type' => 'error', 'message' => 'Keranjang berubah saat menyimpan. Silakan periksa nilai terbaru dan klik Simpan lagi.']);
+                throw ValidationException::withMessages([
+                    'cart' => 'Keranjang berubah saat menyimpan. Silakan periksa nilai terbaru dan klik Simpan lagi.',
+                ]);
+            }
+        }
         $rawSupplierArg = $supplierId;
         $rawPaymentTermArg = $paymentTermId;
         $parsedSupplierArg = $this->normalizeSupplierId($supplierId);

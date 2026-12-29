@@ -262,6 +262,87 @@ test('11% tax-excluded with percentage discount (10%): total 999, qty 1, discoun
   assertEqual(derivedPrice, 1000, 'Derived unit price should be 1000');
 });
 
+test('fractional quantity 0.500 with total 100000 yields unit price 200000 (not coerced to 1)', () => {
+  const derivedPrice = purchaseCalculatorHelper.calculateUnitPriceFromTotal(
+    100000,
+    0.500,
+    0,
+    'fixed',
+    0,
+    false
+  );
+  assertEqual(derivedPrice, 200000, 'Derived unit price for qty 0.500 should be 200000');
+});
+
+test('non-divisible total 100000 for qty 3 derives 33333.33 and preserves exact 100000', () => {
+  const derivedPrice = purchaseCalculatorHelper.calculateUnitPriceFromTotal(
+    100000,
+    3,
+    0,
+    'fixed',
+    0,
+    false
+  );
+  assertEqual(derivedPrice, 33333.33, 'Derived unit price for 100000 / 3 should be 33333.33');
+  const allocated = purchaseCalculatorHelper.allocateTaxFromTotal(100000, 0.11);
+  assertEqual(allocated.total, 100000, 'Allocated total must preserve exact 100000');
+  assertEqual(
+    Math.round((allocated.subtotalBeforeTax + allocated.taxAmount) * 100) / 100,
+    100000,
+    'DPP + tax must sum to exact 100000'
+  );
+});
+
+test('validateUnitPriceInput validates consistently with line total', () => {
+  assertEqual(purchaseCalculatorHelper.validateUnitPriceInput('').isValid, false, 'Blank unit price should fail');
+  assertEqual(purchaseCalculatorHelper.validateUnitPriceInput('abc').isValid, false, 'Non-numeric unit price should fail');
+  assertEqual(purchaseCalculatorHelper.validateUnitPriceInput('-100').isValid, false, 'Negative unit price should fail');
+  const valid = purchaseCalculatorHelper.validateUnitPriceInput('2.185.000');
+  assertEqual(valid.isValid, true, 'Valid localized unit price should pass');
+  assertEqual(valid.numericValue, 2185000, 'Parsed unit price should be 2185000');
+});
+
+test('reconcileManualTotalOnInputChange preserves manual total on same qty and transitions to manual_unit_price on genuine qty/discount/tax/unit change', () => {
+  // Commit 25,000 for quantity 2 -> unit price 12,500
+  const derivedPrice = purchaseCalculatorHelper.calculateUnitPriceFromTotal(25000, 2, 0, 'fixed', 0, false);
+  assertEqual(derivedPrice, 12500, 'Derived unit price should be 12500');
+
+  const item = {
+    quantity: 2,
+    committed_quantity: 2,
+    unit_price: derivedPrice,
+    pricing_intent: 'manual_line_total',
+    manual_line_total: 25000,
+  };
+
+  // Same-value quantity confirmation keeps manual_line_total authoritative
+  purchaseCalculatorHelper.reconcileManualTotalOnInputChange(item, 'quantity');
+  assertEqual(item.pricing_intent, 'manual_line_total', 'Same quantity must preserve manual_line_total');
+  assertEqual(item.manual_line_total, 25000, 'Same quantity must preserve committed 25000');
+
+  // Genuine quantity change 2 -> 3 clears manual_line_total so 12,500 * 3 = 37,500
+  item.quantity = 3;
+  purchaseCalculatorHelper.reconcileManualTotalOnInputChange(item, 'quantity');
+  assertEqual(item.pricing_intent, 'manual_unit_price', 'Actual qty change must transition to manual_unit_price');
+  assertEqual(item.manual_line_total, null, 'Actual qty change must clear manual_line_total');
+  assertEqual(item.unit_price, 12500, 'Established unit price 12500 must be preserved');
+  assertEqual(item.unit_price * item.quantity, 37500, 'Forward total must equal 37500');
+
+  // Discount, tax, tax_included, and unit changes also clear manual_line_total
+  for (const changeType of ['discount', 'tax', 'tax_included', 'unit']) {
+    const manualItem = {
+      quantity: 2,
+      committed_quantity: 2,
+      unit_price: 12500,
+      pricing_intent: 'manual_line_total',
+      manual_line_total: 25000,
+    };
+    purchaseCalculatorHelper.reconcileManualTotalOnInputChange(manualItem, changeType);
+    assertEqual(manualItem.pricing_intent, 'manual_unit_price', `${changeType} change must transition to manual_unit_price`);
+    assertEqual(manualItem.manual_line_total, null, `${changeType} change must clear manual_line_total`);
+  }
+});
+
 // ============ Run tests ============
 
 console.log('Running purchaseCalculatorHelper tests...\n');

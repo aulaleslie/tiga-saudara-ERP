@@ -7,19 +7,31 @@ use Illuminate\Contracts\View\Factory;
 use Illuminate\Contracts\View\View;
 use Illuminate\Foundation\Application;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Str;
+use InvalidArgumentException;
 use Livewire\Component;
 use Modules\Product\Entities\Product;
 use Modules\Product\Entities\ProductPrice;
 use Modules\Product\Entities\ProductUnitConversion;
+use Modules\Purchase\Services\DTOs\PurchaseLinePricingResult;
+use Modules\Purchase\Services\PurchaseLinePricingCalculator;
+use Modules\Purchase\Services\PurchaseNormalizer;
 use Modules\Setting\Entities\Setting;
 use Modules\Setting\Entities\Tax;
 use Modules\Setting\Entities\Unit;
 
 class ProductCart extends Component
 {
+    public const CART_LINE_ID_OPTION = 'cart_line_id';
+    public const SESSION_REVISION_PREFIX = 'purchase_cart_revision.';
+
     public $listeners = ['productSelected', 'discountModalRefresh', 'taxCreated' => 'handleTaxCreated', 'document-business-context-changed' => 'handleBusinessContextChanged'];
 
     public $cart_instance;
+    public int $cartRevision = 0;
+    public array $invalidFields = [];
+    /** Maps superseded Gloudemans rowIds to their immutable cart_line_id (never product_id). */
+    public array $rowIdAliases = [];
     public $global_discount;
     public $global_tax;
     public $global_tax_id;
@@ -86,6 +98,12 @@ class ProductCart extends Component
             $this->is_tax_included = false;
         }
 
+        // Ensure every existing cart item has an immutable cart_line_id BEFORE any
+        // mount-time reconciliation mutates options-derived Gloudemans rowIds.
+        foreach (Cart::instance($this->cart_instance)->content()->values() as $cart_item) {
+            $this->ensureCartLineIdentity($cart_item);
+        }
+
         // Always publish the cart's initial tax state so the parent form persists the same value.
         $this->dispatch('taxIncludedUpdated', (bool) $this->is_tax_included);
         $this->reconcileNonPkpPurchaseCartState();
@@ -112,7 +130,8 @@ class ProductCart extends Component
             $this->is_tax_included = (bool) $data->is_tax_included;
 
             foreach ($cart_items as $cart_item) {
-                $this->ensureCanonicalUnitPricePopulated($cart_item);
+                $cart_item = $this->ensureCartLineIdentity($cart_item);
+                $cart_item = $this->ensureCanonicalUnitPricePopulated($cart_item);
                 $this->initializeCartItemAttributes($cart_item);
             }
             $this->dispatch('globalDiscountTypeUpdated', $this->global_discount_type);
@@ -131,10 +150,172 @@ class ProductCart extends Component
 
             // If there are existing cart items (e.g., from session), initialize their attributes
             foreach ($cart_items as $cart_item) {
-                $this->ensureCanonicalUnitPricePopulated($cart_item);
+                $cart_item = $this->ensureCartLineIdentity($cart_item);
+                $cart_item = $this->ensureCanonicalUnitPricePopulated($cart_item);
                 $this->initializeCartItemAttributes($cart_item);
             }
         }
+
+        $this->cartRevision = $this->currentCartRevision();
+    }
+
+    private function pricingCalculator(): PurchaseLinePricingCalculator
+    {
+        return app(PurchaseLinePricingCalculator::class);
+    }
+
+    public static function revisionSessionKey(string $cartInstance = 'purchase'): string
+    {
+        return self::SESSION_REVISION_PREFIX . ($cartInstance ?: 'purchase');
+    }
+
+    public function currentCartRevision(): int
+    {
+        $key = self::revisionSessionKey((string) $this->cart_instance);
+        if (! session()->has($key)) {
+            session()->put($key, 1);
+        }
+
+        return (int) session()->get($key, 1);
+    }
+
+    private function bumpCartRevision(): int
+    {
+        $next = $this->currentCartRevision() + 1;
+        session()->put(self::revisionSessionKey((string) $this->cart_instance), $next);
+        $this->cartRevision = $next;
+
+        return $next;
+    }
+
+    private function ensureCartLineIdentity($cart_item)
+    {
+        $existingId = data_get($cart_item->options, self::CART_LINE_ID_OPTION);
+        if (is_string($existingId) && $existingId !== '') {
+            return $cart_item;
+        }
+
+        $oldRowId = $cart_item->rowId;
+        $lineId = (string) Str::uuid();
+        $updated = Cart::instance($this->cart_instance)->update($oldRowId, [
+            'options' => array_merge($cart_item->options->toArray(), [
+                self::CART_LINE_ID_OPTION => $lineId,
+            ]),
+        ]);
+        $this->rowIdAliases[$oldRowId] = $lineId;
+        $this->migrateRowKeys($oldRowId, $updated->rowId);
+
+        return $updated;
+    }
+
+    /**
+     * Resolve a cart line unambiguously by current rowId, immutable cart_line_id,
+     * or a tracked alias for that exact line's pre-mutation rowId.
+     * Never falls back to product_id so a stale event cannot mutate a sibling line
+     * of the same product (e.g. BOX vs PCS).
+     */
+    private function resolveCartItem(string $identifier, ?int $expectedRevision = null)
+    {
+        if ($expectedRevision !== null && $expectedRevision !== $this->currentCartRevision()) {
+            return null;
+        }
+
+        $content = Cart::instance($this->cart_instance)->content();
+        $byRowId = $content->get($identifier);
+        if ($byRowId) {
+            return $byRowId;
+        }
+
+        $targetLineId = $this->rowIdAliases[$identifier] ?? $identifier;
+
+        return $content->first(
+            static fn ($item): bool => (string) data_get($item->options, self::CART_LINE_ID_OPTION) === $targetLineId
+        );
+    }
+
+    private function resolveTaxRatePercent(?int $taxId): float
+    {
+        if ($this->cart_instance === 'purchase' && ! $this->isPkp) {
+            return 0.0;
+        }
+
+        if (! $taxId) {
+            return 0.0;
+        }
+
+        $tax = $this->taxes?->find($taxId) ?? Tax::query()->find($taxId);
+
+        return $tax ? (float) $tax->value : 0.0;
+    }
+
+    /**
+     * Centralized application of a normalized PurchaseLinePricingResult to a cart item
+     * and Livewire row-keyed state.
+     */
+    private function applyPricingResult(
+        $cartItem,
+        PurchaseLinePricingResult $result,
+        array $extraOptions = [],
+        bool $explicitEdit = true,
+        bool $recalcFlag = false,
+        ?float $breakdownQty = null
+    ) {
+        $oldRowId = $cartItem->rowId;
+        $lineId = (string) (data_get($cartItem->options, self::CART_LINE_ID_OPTION) ?: Str::uuid());
+
+        $mergedOptions = array_merge($cartItem->options->toArray(), [
+            self::CART_LINE_ID_OPTION => $lineId,
+            'unit_price' => $result->exactEnteredUnitPrice,
+            'entered_unit_price' => $result->exactEnteredUnitPrice,
+            'canonical_unit_price' => $result->canonicalUnitPrice,
+            'entered_quantity' => $result->enteredQuantity,
+            'product_discount' => $result->enteredDiscountCurrency,
+            'product_discount_input' => $result->enteredDiscountInput,
+            'entered_product_discount_amount' => $result->enteredDiscountInput,
+            'product_discount_type' => $result->discountType,
+            'is_discount_capped' => $result->isDiscountCapped,
+            'sub_total' => $result->subTotal,
+            'sub_total_before_tax' => $result->subTotalBeforeTax,
+            'product_tax_amount' => $result->productTaxAmount,
+            'pricing_source' => $result->pricingSource,
+            'manual_line_total' => $result->pricingSource === PurchaseLinePricingCalculator::INTENT_MANUAL_LINE_TOTAL
+                ? $result->subTotal
+                : null,
+            PurchaseNormalizer::EXPLICIT_EDIT_FLAG => $explicitEdit,
+            \App\Support\RowTotalRoundingCalculator::RECALC_FLAG => $recalcFlag,
+        ], $extraOptions);
+
+        $updatedCartItem = Cart::instance($this->cart_instance)->update($oldRowId, [
+            'qty' => $result->enteredQuantity,
+            'price' => $result->enteredUnitPrice,
+            'unit_price' => $result->enteredUnitPrice,
+            'options' => $mergedOptions,
+        ]);
+
+        $newRowId = $updatedCartItem->rowId;
+        $this->migrateRowKeys($oldRowId, $newRowId);
+
+        $this->quantity[$newRowId] = $result->enteredQuantity;
+        $this->unit_price[$newRowId] = $result->enteredUnitPrice;
+        $this->line_total[$newRowId] = $result->subTotal;
+        $this->discount_type[$newRowId] = $result->discountType;
+        $this->item_discount[$newRowId] = $result->enteredDiscountInput;
+        $this->quantityBreakdowns[$newRowId] = $this->calculateConversionBreakdown(
+            (int) $updatedCartItem->id,
+            $breakdownQty ?? $result->canonicalQuantity
+        );
+
+        unset($this->invalidFields[$lineId]);
+        $this->resetErrorBag([
+            "unit_price.{$oldRowId}",
+            "unit_price.{$newRowId}",
+            "line_total.{$oldRowId}",
+            "line_total.{$newRowId}",
+        ]);
+
+        $this->bumpCartRevision();
+
+        return $updatedCartItem;
     }
 
     private function getAvailableUnitsForCartItem($cart_item): array
@@ -202,11 +383,11 @@ class ProductCart extends Component
         return $units;
     }
 
-    private function ensureCanonicalUnitPricePopulated($cart_item): void
+    private function ensureCanonicalUnitPricePopulated($cart_item)
     {
         $canonicalPrice = $cart_item->options->canonical_unit_price ?? null;
         if (is_numeric($canonicalPrice) && (float) $canonicalPrice > 0) {
-            return;
+            return $cart_item;
         }
 
         $factor = (float) ($cart_item->options->conversion_factor ?? 1.0);
@@ -216,19 +397,31 @@ class ProductCart extends Component
 
         $enteredPrice = (float) ($cart_item->price ?? 0);
         if ($enteredPrice > 0) {
-            $canonicalBasePrice = $enteredPrice / $factor;
-            Cart::instance($this->cart_instance)->update($cart_item->rowId, [
+            $oldRowId = $cart_item->rowId;
+            $canonicalBasePrice = round($enteredPrice / $factor, 6);
+            $updated = Cart::instance($this->cart_instance)->update($oldRowId, [
                 'options' => array_merge($cart_item->options->toArray(), [
                     'canonical_unit_price' => $canonicalBasePrice,
                 ]),
             ]);
+            $this->migrateRowKeys($oldRowId, $updated->rowId);
+
+            return $updated;
         }
+
+        return $cart_item;
     }
 
     private function migrateRowKeys(string $oldRowId, string $newRowId): void
     {
         if ($oldRowId === $newRowId) {
             return;
+        }
+
+        $item = Cart::instance($this->cart_instance)->content()->get($newRowId);
+        $lineId = $item ? (string) data_get($item->options, self::CART_LINE_ID_OPTION, '') : '';
+        if ($lineId !== '') {
+            $this->rowIdAliases[$oldRowId] = $lineId;
         }
 
         foreach ([
@@ -393,25 +586,33 @@ class ProductCart extends Component
         // If business changed from PKP to non-PKP, remove tax data
         if ($previousPkpState && !$this->isPkp) {
             foreach ($cartItems as $item) {
+                $oldRowId = $item->rowId;
                 $newOptions = $item->options->toArray();
                 unset($newOptions['product_tax']);
                 $newOptions['product_tax_amount'] = 0.0;
                 $newOptions['sub_total'] = $newOptions['sub_total_before_tax'] ?? $newOptions['sub_total'];
-                $this->product_tax[$item->id] = null;
-                $cart->update($item->rowId, ['options' => $newOptions]);
+                $updated = $cart->update($oldRowId, ['options' => $newOptions]);
+                $this->migrateRowKeys($oldRowId, $updated->rowId);
+                $this->product_tax[$updated->rowId] = null;
+                $this->line_total[$updated->rowId] = $newOptions['sub_total'];
             }
+            $this->bumpCartRevision();
         }
         // If business changed from non-PKP to PKP, reload taxes and leave tax selection empty unless default exists
         elseif (!$previousPkpState && $this->isPkp) {
             foreach ($cartItems as $item) {
+                $oldRowId = $item->rowId;
                 $newOptions = $item->options->toArray();
                 // Leave tax empty initially, will be required before save
                 $newOptions['product_tax'] = null;
                 $newOptions['product_tax_amount'] = 0.0;
                 $newOptions['sub_total'] = $newOptions['sub_total_before_tax'] ?? $newOptions['sub_total'];
-                $this->product_tax[$item->id] = null;
-                $cart->update($item->rowId, ['options' => $newOptions]);
+                $updated = $cart->update($oldRowId, ['options' => $newOptions]);
+                $this->migrateRowKeys($oldRowId, $updated->rowId);
+                $this->product_tax[$updated->rowId] = null;
+                $this->line_total[$updated->rowId] = $newOptions['sub_total'];
             }
+            $this->bumpCartRevision();
         }
     }
 
@@ -439,7 +640,7 @@ class ProductCart extends Component
             return $storedTaxId;
         }
 
-        return $this->normalizeTaxId($this->product_tax[$cartItem->id] ?? null);
+        return $this->normalizeTaxId($this->product_tax[$cartItem->rowId] ?? null);
     }
 
     private function syncProductTaxState($cartItem, mixed $taxId = null): ?int
@@ -449,7 +650,7 @@ class ProductCart extends Component
             $resolvedTaxId = $this->resolvePersistedProductTax($cartItem);
         }
 
-        $this->product_tax[$cartItem->id] = $resolvedTaxId;
+        $this->product_tax[$cartItem->rowId] = $resolvedTaxId;
 
         return $resolvedTaxId;
     }
@@ -485,7 +686,8 @@ class ProductCart extends Component
                 $resolvedTaxId
             );
 
-            $updatedItem = $cart->update($cartItem->rowId, [
+            $oldRowId = $cartItem->rowId;
+            $updatedItem = $cart->update($oldRowId, [
                 'options' => array_merge($cartItem->options->toArray(), [
                     'product_tax' => $resolvedTaxId,
                     'sub_total' => $calculated['sub_total'],
@@ -494,7 +696,7 @@ class ProductCart extends Component
                     \App\Support\RowTotalRoundingCalculator::RECALC_FLAG => true,
                 ]),
             ]);
-            $this->migrateRowKeys($cartItem->rowId, $updatedItem->rowId);
+            $this->migrateRowKeys($oldRowId, $updatedItem->rowId);
         }
     }
 
@@ -507,6 +709,18 @@ class ProductCart extends Component
         $cart = Cart::instance($this->cart_instance);
 
         foreach ($cart->content() as $cartItem) {
+            // Hydrated persisted detail rows must not be mutated or flagged for
+            // recalculation on mount: opening an existing Purchase is a read, not
+            // an explicit repricing event.
+            $isHydratedPersistedRow = ! empty(data_get($cartItem->options, \Modules\Purchase\Services\PurchaseMonetaryEditService::DETAIL_ID_OPTION))
+                && ! (bool) data_get($cartItem->options, \App\Support\RowTotalRoundingCalculator::RECALC_FLAG, false)
+                && ! (bool) data_get($cartItem->options, PurchaseNormalizer::EXPLICIT_EDIT_FLAG, false);
+
+            if ($isHydratedPersistedRow) {
+                $this->line_total[$cartItem->rowId] = (float) ($cartItem->options->sub_total ?? 0);
+                continue;
+            }
+
             $normalizedUnitPrice = $this->resolveNonPkpUnitPrice($cartItem);
             $discountAmount = (float) ($cartItem->options->product_discount ?? 0);
             $calculated = $this->calculateSubtotalAndTax(
@@ -524,7 +738,8 @@ class ProductCart extends Component
             $subTotal = $storedTotal ?? $calculated['sub_total'];
             $subTotalBeforeTax = $storedTotal ?? $calculated['sub_total_before_tax'];
 
-            $updatedItem = $cart->update($cartItem->rowId, [
+            $oldRowId = $cartItem->rowId;
+            $updatedItem = $cart->update($oldRowId, [
                 'price' => $normalizedUnitPrice,
                 'options' => array_merge($cartItem->options->toArray(), [
                     'unit_price' => $normalizedUnitPrice,
@@ -536,7 +751,7 @@ class ProductCart extends Component
                 ]),
             ]);
 
-            $this->migrateRowKeys($cartItem->rowId, $updatedItem->rowId);
+            $this->migrateRowKeys($oldRowId, $updatedItem->rowId);
             $this->line_total[$updatedItem->rowId] = $subTotal;
             $this->product_tax[$updatedItem->rowId] = null;
         }
@@ -719,6 +934,7 @@ class ProductCart extends Component
             'price'  => $calc['price'],   // unit price (may already include tax depending on flag)
             'weight' => 1,
             'options' => [
+                self::CART_LINE_ID_OPTION => (string) Str::uuid(),
                 'product_discount'        => 0.00,
                 'product_discount_input'  => 0.00,
                 'product_discount_type'   => 'fixed',
@@ -741,25 +957,32 @@ class ProductCart extends Component
         ]);
 
         $this->initializeCartItemAttributes($cartItem);
+        $this->bumpCartRevision();
     }
 
     public function removeItem($row_id): void
     {
-        $cart_item = Cart::instance($this->cart_instance)->content()->get($row_id);
-        Cart::instance($this->cart_instance)->remove($row_id);
-        if ($cart_item) {
-            $rowId = $cart_item->rowId;
-            unset($this->check_quantity[$rowId]);
-            unset($this->quantity[$rowId]);
-            unset($this->unit_price[$rowId]);
-            unset($this->line_total[$rowId]);
-            unset($this->discount_type[$rowId]);
-            unset($this->item_discount[$rowId]);
-            unset($this->product_tax[$rowId]);
-            unset($this->selected_unit[$rowId]);
-            unset($this->available_units[$rowId]);
-            unset($this->quantityBreakdowns[$rowId]);
+        $cart_item = $this->resolveCartItem((string) $row_id);
+        if (! $cart_item) {
+            return;
         }
+        $rowId = $cart_item->rowId;
+        $lineId = (string) data_get($cart_item->options, self::CART_LINE_ID_OPTION, '');
+        Cart::instance($this->cart_instance)->remove($rowId);
+        unset($this->check_quantity[$rowId]);
+        unset($this->quantity[$rowId]);
+        unset($this->unit_price[$rowId]);
+        unset($this->line_total[$rowId]);
+        unset($this->discount_type[$rowId]);
+        unset($this->item_discount[$rowId]);
+        unset($this->product_tax[$rowId]);
+        unset($this->selected_unit[$rowId]);
+        unset($this->available_units[$rowId]);
+        unset($this->quantityBreakdowns[$rowId]);
+        if ($lineId !== '') {
+            unset($this->invalidFields[$lineId]);
+        }
+        $this->bumpCartRevision();
     }
 
     public function updatedGlobalTax(): void
@@ -777,19 +1000,23 @@ class ProductCart extends Component
 
     private function resolveExactUnitPrice($cartItem): float
     {
-        $enteredUnitPrice = $cartItem->options->entered_unit_price ?? null;
-        if (is_numeric($enteredUnitPrice) && (float) $enteredUnitPrice > 0) {
-            return (float) $enteredUnitPrice;
-        }
-
         $factor = (float) ($cartItem->options->conversion_factor ?? 1.0);
         if ($factor <= 0) {
             $factor = 1.0;
         }
 
+        $enteredUnitPrice = $cartItem->options->entered_unit_price ?? null;
         $canonicalUnitPrice = $cartItem->options->canonical_unit_price ?? null;
+
         if (is_numeric($canonicalUnitPrice) && (float) $canonicalUnitPrice > 0) {
-            return (float) $canonicalUnitPrice * $factor;
+            $fromCanonical = (float) $canonicalUnitPrice * $factor;
+            if (! is_numeric($enteredUnitPrice) || (float) $enteredUnitPrice <= 0 || abs($fromCanonical - (float) $enteredUnitPrice) < 0.01) {
+                return $fromCanonical;
+            }
+        }
+
+        if (is_numeric($enteredUnitPrice) && (float) $enteredUnitPrice > 0) {
+            return (float) $enteredUnitPrice;
         }
 
         return (float) $cartItem->price;
@@ -800,21 +1027,20 @@ class ProductCart extends Component
         $this->updateQuantity($row_id, $product_id, $value);
     }
 
-    public function updateQuantity($row_id, $product_id, $newQty = null): void
+    public function updateQuantity($row_id, $product_id, $newQty = null, ?int $expectedRevision = null): void
     {
-        $cart_item = Cart::instance($this->cart_instance)->content()->get($row_id);
-        if (! $cart_item && $product_id) {
-            $cart_item = Cart::instance($this->cart_instance)->search(fn ($item) => $item->id == $product_id)->first();
+        $cart_item = $this->resolveCartItem((string) $row_id, $expectedRevision);
+        if (! $cart_item) {
+            return;
         }
-        if (!$cart_item) return;
         $row_id = $cart_item->rowId;
-        $productId = (int) $cart_item->id;
 
         if ($newQty !== null) {
-            $this->quantity[$row_id] = max(0.001, (float) $newQty);
+            $parsedQty = $this->pricingCalculator()->parseLocalizedNumber($newQty, false);
+            $this->quantity[$row_id] = max(0.001, $parsedQty !== null ? (float) $parsedQty : (float) $cart_item->qty);
         }
 
-        $qty = (float) ($this->quantity[$row_id] ?? $cart_item->qty);
+        $qty = max(0.001, round((float) ($this->quantity[$row_id] ?? $cart_item->qty), 3));
 
         // Max quantity check. Only outbound carts are limited by stock on hand: a
         // Purchase orders new inventory, so it must be able to exceed current stock
@@ -828,73 +1054,69 @@ class ProductCart extends Component
             }
         }
 
-        // Preserve unit price: quantity changes must not derive a new unit price.
-        // For manual_line_total pricing, use the already-derived unit price.
-        // For other pricing sources, reconstruct the exact unit price from canonical_unit_price
-        // and conversion_factor to preserve repeating-decimal precision (e.g., 100000 ÷ 3).
-        $pricingSource = $cart_item->options->pricing_source ?? 'automatic';
+        $pricingSource = strtolower((string) ($cart_item->options->pricing_source ?? PurchaseLinePricingCalculator::INTENT_AUTOMATIC));
+        $isSameQuantity = round($qty, 3) === round((float) $cart_item->qty, 3);
 
-        if ($pricingSource === 'manual_line_total') {
-            // Manual line total override: preserve the currently set price
-            $displayUnitPrice = (float) ($this->unit_price[$row_id] ?? $cart_item->price);
-            $exactUnitPrice = $displayUnitPrice;
-        } else {
-            // Automatic or manual_unit_price: derive exact from canonical
-            $enteredUnitPrice = $cart_item->options->entered_unit_price ?? null;
-            if (is_numeric($enteredUnitPrice) && (float) $enteredUnitPrice > 0) {
-                $exactUnitPrice = (float) $enteredUnitPrice;
-            } else {
-                $factor = (float) ($cart_item->options->conversion_factor ?? 1.0);
-                if ($factor <= 0) {
-                    $factor = 1.0;
-                }
-
-                $canonicalUnitPrice = $cart_item->options->canonical_unit_price ?? null;
-                if (is_numeric($canonicalUnitPrice) && (float) $canonicalUnitPrice > 0) {
-                    $exactUnitPrice = (float) $canonicalUnitPrice * $factor;
-                } else {
-                    $exactUnitPrice = (float) ($cart_item->price ?? 0);
-                }
-            }
-            $displayUnitPrice = round($exactUnitPrice, 2);
-            $this->unit_price[$row_id] = $displayUnitPrice;
+        // Same-value quantity confirmation on a manual_line_total row is a no-op:
+        // preserve the exact committed total (e.g. 100000 for qty 3 with price 33333.33).
+        if ($pricingSource === PurchaseLinePricingCalculator::INTENT_MANUAL_LINE_TOTAL && $isSameQuantity) {
+            $this->quantity[$row_id] = (float) $cart_item->qty;
+            $this->line_total[$row_id] = (float) ($cart_item->options->sub_total ?? 0);
+            $this->recalculateCart();
+            return;
         }
 
-        $discountAmount = (float) ($cart_item->options->product_discount ?? 0);
+        $factor = (float) ($cart_item->options->conversion_factor ?? 1.0);
+        if ($factor <= 0) {
+            $factor = 1.0;
+        }
 
-        $calculated = $this->calculateSubtotalAndTax(
-            $exactUnitPrice,
-            $qty,
-            $discountAmount,
-            $this->syncProductTaxState($cart_item),
-            $pricingSource
+        if ($pricingSource === PurchaseLinePricingCalculator::INTENT_MANUAL_LINE_TOTAL) {
+            // Actual quantity change after manual_line_total: preserve the established
+            // 2-decimal entered unit price and calculate the new total forward.
+            $exactUnitPrice = round((float) ($this->unit_price[$row_id] ?? $cart_item->price), 2);
+            $canonicalUnitPrice = null;
+            $nextPricingSource = PurchaseLinePricingCalculator::INTENT_MANUAL_UNIT_PRICE;
+        } else {
+            $exactUnitPrice = $this->resolveExactUnitPrice($cart_item);
+            $canonicalUnitPrice = is_numeric($cart_item->options->canonical_unit_price ?? null) && (float) $cart_item->options->canonical_unit_price > 0
+                ? (float) $cart_item->options->canonical_unit_price
+                : null;
+            $nextPricingSource = $pricingSource === PurchaseLinePricingCalculator::INTENT_AUTOMATIC
+                ? PurchaseLinePricingCalculator::INTENT_AUTOMATIC
+                : PurchaseLinePricingCalculator::INTENT_MANUAL_UNIT_PRICE;
+        }
+
+        $discType = strtolower((string) ($cart_item->options->product_discount_type ?? $this->discount_type[$row_id] ?? 'fixed'));
+        $discountInput = (float) (
+            $cart_item->options->product_discount_input
+            ?? $cart_item->options->entered_product_discount_amount
+            ?? $this->item_discount[$row_id]
+            ?? $cart_item->options->product_discount
+            ?? 0
+        );
+        $taxId = $this->syncProductTaxState($cart_item);
+        $taxRatePercent = $this->resolveTaxRatePercent($taxId);
+
+        $result = $this->pricingCalculator()->calculateFromUnitPrice(
+            enteredQuantity: $qty,
+            enteredUnitPrice: $exactUnitPrice,
+            conversionFactor: $factor,
+            discountType: $discType,
+            enteredDiscountInput: $discountInput,
+            taxRatePercent: $taxRatePercent,
+            isTaxIncluded: $this->isPkp && (bool) $this->is_tax_included,
+            pricingSource: $nextPricingSource,
+            isDiscountCapped: (bool) ($cart_item->options->is_discount_capped ?? false),
+            exactCanonicalUnitPrice: $canonicalUnitPrice,
         );
 
-        $updatedCartItem = Cart::instance($this->cart_instance)->update($row_id, [
-            'qty' => $qty,
-            'price' => $displayUnitPrice,
-            'unit_price' => $displayUnitPrice,
-            'options' => array_merge($cart_item->options->toArray(), [
-                'sub_total' => $calculated['sub_total'],
-                'sub_total_before_tax' => $calculated['sub_total_before_tax'],
-                'product_tax_amount' => $calculated['product_tax_amount'],
-                'entered_quantity' => $qty,
-                'entered_unit_price' => $exactUnitPrice,
-                \App\Support\RowTotalRoundingCalculator::RECALC_FLAG => true,
-            ]),
-        ]);
-
-        $newRowId = $updatedCartItem->rowId;
-        $this->migrateRowKeys($row_id, $newRowId);
-
-        $this->line_total[$newRowId] = $calculated['sub_total'];
-        $this->recalculateCart();
-        $this->quantity[$newRowId] = $qty;
-        $this->unit_price[$newRowId] = $displayUnitPrice;
-        $this->line_total[$newRowId] = $calculated['sub_total'];
-        $this->quantityBreakdowns[$newRowId] = $this->calculateConversionBreakdown(
-            $productId,
-            $qty
+        $this->applyPricingResult(
+            cartItem: $cart_item,
+            result: $result,
+            explicitEdit: true,
+            recalcFlag: true,
+            breakdownQty: $qty,
         );
         $this->recalculateCart();
     }
@@ -1025,270 +1247,281 @@ class ProductCart extends Component
         $this->setProductDiscount($row_id, $product_id);
     }
 
-    public function setProductDiscount($row_id, $product_id): void
+    public function setProductDiscount($row_id, $product_id, ?int $expectedRevision = null): void
     {
-        $cart_item = Cart::instance($this->cart_instance)->content()->get($row_id);
-        if (! $cart_item && $product_id) {
-            $cart_item = Cart::instance($this->cart_instance)->search(fn ($item) => $item->id == $product_id)->first();
+        $cart_item = $this->resolveCartItem((string) $row_id, $expectedRevision);
+        if (! $cart_item) {
+            return;
         }
-        if (!$cart_item) return;
         $row_id = $cart_item->rowId;
 
         $exactUnitPrice = $this->resolveExactUnitPrice($cart_item);
-        $displayUnitPrice = round($exactUnitPrice, 2);
-        $quantity = $cart_item->qty;
-
-        $raw_discount_input = $this->item_discount[$row_id] ?? 0;
-        $sanitized_discount_input = is_numeric($raw_discount_input) ? (float) $raw_discount_input : 0;
-
-        $discType = $this->discount_type[$row_id] ?? 'fixed';
-
-        $isDiscountCapped = false;
-        if ($discType === 'percentage') {
-            if ($sanitized_discount_input > 100) {
-                $sanitized_discount_input = 100;
-                $this->item_discount[$row_id] = 100;
-                $isDiscountCapped = true;
-                session()->flash('message', 'Diskon tidak boleh lebih dari 100%');
-            } elseif ($sanitized_discount_input < 0) {
-                $sanitized_discount_input = 0;
-                $this->item_discount[$row_id] = 0;
-                session()->flash('message', 'Diskon tidak boleh kurang dari 0%');
-            } else {
-                $this->item_discount[$row_id] = round($sanitized_discount_input, 2);
-            }
-        } else {
-            if ($sanitized_discount_input > $exactUnitPrice) {
-                $sanitized_discount_input = $exactUnitPrice;
-                $this->item_discount[$row_id] = round($exactUnitPrice, 2);
-                $isDiscountCapped = true;
-                session()->flash('message', 'Diskon tidak boleh melebihi harga satuan');
-            } elseif ($sanitized_discount_input < 0) {
-                $sanitized_discount_input = 0;
-                $this->item_discount[$row_id] = 0;
-                session()->flash('message', 'Diskon tidak boleh kurang dari 0');
-            } else {
-                $this->item_discount[$row_id] = round($sanitized_discount_input, 2);
-            }
-        }
-
-        $discount_amount = 0;
-        if ($discType == 'fixed') {
-            $discount_amount = $sanitized_discount_input;
-        } elseif ($discType == 'percentage') {
-            $discount_amount = $exactUnitPrice * ($sanitized_discount_input / 100);
-        }
-
-        if ($discount_amount > $exactUnitPrice) {
-            $discount_amount = $exactUnitPrice;
-            $isDiscountCapped = true;
-        }
-
-        $pricingSource = $cart_item->options->pricing_source ?? 'automatic';
-        $updated_cart_data = $this->calculateSubtotalAndTax(
-            $exactUnitPrice,
-            $quantity,
-            $discount_amount,
-            $this->syncProductTaxState($cart_item),
-            $pricingSource
-        );
-
-        $appliedDiscountInput = $discType === 'fixed'
-            ? $sanitized_discount_input
-            : $this->item_discount[$row_id];
-
-        $updatedCartItem = Cart::instance($this->cart_instance)->update($row_id, [
-            'price' => $displayUnitPrice,
-            'unit_price' => $displayUnitPrice,
-            'options' => array_merge($cart_item->options->toArray(), [
-                'entered_unit_price' => $exactUnitPrice,
-                'sub_total' => $updated_cart_data['sub_total'],
-                'sub_total_before_tax' => $updated_cart_data['sub_total_before_tax'],
-                'product_tax_amount' => $updated_cart_data['product_tax_amount'],
-                'product_discount' => $discount_amount,
-                'product_discount_input' => $appliedDiscountInput,
-                'product_discount_type' => $discType,
-                'entered_product_discount_amount' => $appliedDiscountInput,
-                'is_discount_capped' => $isDiscountCapped,
-                \App\Support\RowTotalRoundingCalculator::RECALC_FLAG => true,
-            ]),
-        ]);
-
-        $newRowId = $updatedCartItem->rowId;
-        $this->migrateRowKeys($row_id, $newRowId);
-
-        $this->line_total[$newRowId] = $updated_cart_data['sub_total'];
-        $this->recalculateCart();
-        session()->flash('discount_message' . $newRowId, 'Diskon berhasil diterapkan!');
-    }
-
-    public function updatePrice($row_id, $product_id): void
-    {
-        $cart_item = Cart::instance($this->cart_instance)->content()->get($row_id);
-        if (! $cart_item && $product_id) {
-            $cart_item = Cart::instance($this->cart_instance)->search(fn ($item) => $item->id == $product_id)->first();
-        }
-        if (!$cart_item) return;
-        $row_id = $cart_item->rowId;
-
-        // Validate and set new price
-        $new_price = (float) ($this->unit_price[$row_id] ?? $cart_item->price);
         $factor = (float) ($cart_item->options->conversion_factor ?? 1.0);
         if ($factor <= 0) {
             $factor = 1.0;
         }
-        $canonicalUnitPrice = $new_price / $factor;
+        $quantity = (float) $cart_item->qty;
 
-        // if percentage, recalculate discount amount
-        $discount_amount = (float) ($cart_item->options->product_discount ?? 0);
         $raw_discount_input = $this->item_discount[$row_id] ?? 0;
-        $sanitized_discount_input = is_numeric($raw_discount_input) ? (float) $raw_discount_input : 0;
-        $discType = $this->discount_type[$row_id] ?? 'fixed';
+        $parsedDiscount = $this->pricingCalculator()->parseLocalizedNumber($raw_discount_input, true);
+        $sanitized_discount_input = $parsedDiscount !== null ? (float) $parsedDiscount : 0.0;
+
+        $discType = strtolower((string) ($this->discount_type[$row_id] ?? 'fixed'));
         $isDiscountCapped = false;
-        if ($discType == 'percentage') {
-            $discount_amount = $new_price * ($sanitized_discount_input / 100);
-            $isDiscountCapped = $sanitized_discount_input >= 100;
-        } else {
-            if ($discount_amount > $new_price) {
-                $discount_amount = $new_price;
-                $sanitized_discount_input = $new_price;
-                $this->item_discount[$row_id] = round($new_price, 2);
+
+        if ($discType === 'percentage') {
+            if ($sanitized_discount_input > 100) {
+                $sanitized_discount_input = 100.0;
                 $isDiscountCapped = true;
+                session()->flash('message', 'Diskon tidak boleh lebih dari 100%');
+            } elseif ($sanitized_discount_input < 0) {
+                $sanitized_discount_input = 0.0;
+                session()->flash('message', 'Diskon tidak boleh kurang dari 0%');
+            } else {
+                $sanitized_discount_input = round($sanitized_discount_input, 2);
+                $isDiscountCapped = $sanitized_discount_input >= 100.0;
+            }
+        } else {
+            if ($sanitized_discount_input > $exactUnitPrice) {
+                $sanitized_discount_input = $exactUnitPrice;
+                $isDiscountCapped = $exactUnitPrice > 0;
+                session()->flash('message', 'Diskon tidak boleh melebihi harga satuan');
+            } elseif ($sanitized_discount_input < 0) {
+                $sanitized_discount_input = 0.0;
+                session()->flash('message', 'Diskon tidak boleh kurang dari 0');
+            } else {
+                $sanitized_discount_input = round($sanitized_discount_input, 2);
             }
         }
 
-        // Manual price update sets pricing_source to manual_unit_price
-        $pricingSource = 'manual_unit_price';
+        $pricingSource = strtolower((string) ($cart_item->options->pricing_source ?? PurchaseLinePricingCalculator::INTENT_AUTOMATIC));
+        $nextPricingSource = $pricingSource === PurchaseLinePricingCalculator::INTENT_AUTOMATIC
+            ? PurchaseLinePricingCalculator::INTENT_AUTOMATIC
+            : PurchaseLinePricingCalculator::INTENT_MANUAL_UNIT_PRICE;
 
-        // Use calculateSubtotalAndTax function to calculate
-        $calculated = $this->calculateSubtotalAndTax(
-            $new_price,
-            $cart_item->qty,
-            $discount_amount,
-            $this->syncProductTaxState($cart_item),
-            $pricingSource
+        $taxId = $this->syncProductTaxState($cart_item);
+        $taxRatePercent = $this->resolveTaxRatePercent($taxId);
+        $canonicalUnitPrice = is_numeric($cart_item->options->canonical_unit_price ?? null) && (float) $cart_item->options->canonical_unit_price > 0
+            ? (float) $cart_item->options->canonical_unit_price
+            : null;
+
+        $result = $this->pricingCalculator()->calculateFromUnitPrice(
+            enteredQuantity: $quantity,
+            enteredUnitPrice: $exactUnitPrice,
+            conversionFactor: $factor,
+            discountType: $discType,
+            enteredDiscountInput: $sanitized_discount_input,
+            taxRatePercent: $taxRatePercent,
+            isTaxIncluded: $this->isPkp && (bool) $this->is_tax_included,
+            pricingSource: $nextPricingSource,
+            isDiscountCapped: $isDiscountCapped,
+            exactCanonicalUnitPrice: $canonicalUnitPrice,
         );
 
-        // Update cart item
-        $updatedCartItem = Cart::instance($this->cart_instance)->update($row_id, [
-            'price' => $new_price,
-            'unit_price' => $new_price,
-            'options' => array_merge($cart_item->options->toArray(), [
-                'unit_price' => $canonicalUnitPrice,
-                'sub_total' => $calculated['sub_total'],
-                'sub_total_before_tax' => $calculated['sub_total_before_tax'],
-                'product_tax_amount' => $calculated['product_tax_amount'],
-                'product_discount' => $discount_amount,
-                'product_discount_input' => $sanitized_discount_input,
-                'product_discount_type' => $discType,
-                'entered_product_discount_amount' => $sanitized_discount_input,
-                'entered_unit_price' => $new_price,
-                'canonical_unit_price' => $canonicalUnitPrice,
-                'pricing_source' => $pricingSource,
-                'is_discount_capped' => $isDiscountCapped,
-                \App\Support\RowTotalRoundingCalculator::RECALC_FLAG => false,
-            ]),
-        ]);
+        $updatedCartItem = $this->applyPricingResult(
+            cartItem: $cart_item,
+            result: $result,
+            explicitEdit: true,
+            recalcFlag: true,
+        );
 
-        $newRowId = $updatedCartItem->rowId;
-        $this->migrateRowKeys($row_id, $newRowId);
-
-        $this->line_total[$newRowId] = $calculated['sub_total'];
         $this->recalculateCart();
+        session()->flash('discount_message' . $updatedCartItem->rowId, 'Diskon berhasil diterapkan!');
     }
 
-    public function updateLineTotal($row_id, $product_id): void
+    public function updatePrice($row_id, $product_id, mixed $explicitValue = null, ?int $expectedRevision = null): bool
     {
-        $cart_item = Cart::instance($this->cart_instance)->content()->get($row_id);
-        if (! $cart_item && $product_id) {
-            $cart_item = Cart::instance($this->cart_instance)->search(fn ($item) => $item->id == $product_id)->first();
+        $cart_item = $this->resolveCartItem((string) $row_id, $expectedRevision);
+        if (! $cart_item) {
+            return false;
         }
-        if (!$cart_item) return;
         $row_id = $cart_item->rowId;
+        $lineId = (string) (data_get($cart_item->options, self::CART_LINE_ID_OPTION) ?: $row_id);
 
-        $requestedLineTotal = $this->line_total[$row_id] ?? $cart_item->options->sub_total;
+        $rawPrice = $explicitValue !== null
+            ? $explicitValue
+            : ($this->unit_price[$row_id] ?? null);
 
-        if (!is_numeric($requestedLineTotal) || $requestedLineTotal < 0) {
-            $this->line_total[$row_id] = $cart_item->options->sub_total;
-            session()->flash('message', 'Total baris tidak valid.');
-            return;
+        if ($explicitValue !== null) {
+            $this->unit_price[$row_id] = $explicitValue;
         }
 
-        $requestedLineTotal = (float) $requestedLineTotal;
-        $qty = ($this->cart_instance === 'purchase') ? max(0.001, round((float) $cart_item->qty, 3)) : max(1, (int) $cart_item->qty);
-        $tax_id = $this->syncProductTaxState($cart_item);
-
-        // 1. Find tax rate
-        $taxRate = 0;
-        if ($tax_id) {
-            $tax = $this->taxes->find($tax_id);
-            if ($tax) {
-                $taxRate = $tax->value / 100;
-            }
+        try {
+            $validatedPrice = $this->pricingCalculator()->parseNonNegativeDecimal(
+                $rawPrice,
+                'Harga satuan',
+                PurchaseLinePricingCalculator::MAX_UNIT_PRICE,
+                treatThreeDigitDotAsThousands: true,
+            );
+        } catch (InvalidArgumentException $e) {
+            // Retain invalid pending input visibly; do not mutate cart values.
+            $this->invalidFields[$lineId] = [
+                'field' => 'unit_price',
+                'message' => $e->getMessage(),
+            ];
+            $this->addError("unit_price.{$row_id}", $e->getMessage());
+            session()->flash('message', $e->getMessage());
+            return false;
         }
 
-        // 2. Find effective price (per unit, before line tax but after discount)
-        if ($this->is_tax_included) {
-            $effective_price = $requestedLineTotal / $qty;
-        } else {
-            $effective_price = ($requestedLineTotal / $qty) / (1 + $taxRate);
+        $factor = (float) ($cart_item->options->conversion_factor ?? 1.0);
+        if ($factor <= 0) {
+            $factor = 1.0;
         }
 
-        // 3. Reverse discount to find base unit price
-        $discount_type = $this->discount_type[$row_id] ?? 'fixed';
-        $discount_input = $this->item_discount[$row_id] ?? 0;
+        $raw_discount_input = $this->item_discount[$row_id]
+            ?? $cart_item->options->product_discount_input
+            ?? $cart_item->options->entered_product_discount_amount
+            ?? $cart_item->options->product_discount
+            ?? 0;
+        $parsedDiscount = $this->pricingCalculator()->parseLocalizedNumber($raw_discount_input, true);
+        $sanitized_discount_input = $parsedDiscount !== null ? max(0.0, (float) $parsedDiscount) : 0.0;
+        $discType = strtolower((string) ($this->discount_type[$row_id] ?? $cart_item->options->product_discount_type ?? 'fixed'));
 
-        if ($discount_type === 'percentage') {
-            $pct = min(100, max(0, (float) $discount_input)) / 100;
-            if ($pct >= 1.0) {
-                // 100% or more discount: only allow zero total
-                if ($requestedLineTotal > 0.01) {
-                    $this->line_total[$row_id] = $cart_item->options->sub_total;
-                    session()->flash('message', 'Total baris lebih dari 0 tidak dimungkinkan dengan diskon 100%.');
-                    return;
-                }
-                $base_price = 0;
-            } else {
-                $base_price = $effective_price / (1 - $pct);
-            }
-        } else {
-            $base_price = $effective_price + (float) $discount_input;
-        }
+        $taxId = $this->syncProductTaxState($cart_item);
+        $taxRatePercent = $this->resolveTaxRatePercent($taxId);
 
-        $this->unit_price[$row_id] = round($base_price, 2);
+        $result = $this->pricingCalculator()->calculateFromUnitPrice(
+            enteredQuantity: (float) $cart_item->qty,
+            enteredUnitPrice: (string) $validatedPrice,
+            conversionFactor: $factor,
+            discountType: $discType,
+            enteredDiscountInput: $sanitized_discount_input,
+            taxRatePercent: $taxRatePercent,
+            isTaxIncluded: $this->isPkp && (bool) $this->is_tax_included,
+            pricingSource: PurchaseLinePricingCalculator::INTENT_MANUAL_UNIT_PRICE,
+        );
 
-        $allocated = $this->allocateTaxFromAuthoritativeTotal($requestedLineTotal, $tax_id);
+        $this->applyPricingResult(
+            cartItem: $cart_item,
+            result: $result,
+            explicitEdit: true,
+            recalcFlag: false,
+        );
 
-        $discount_amount = $cart_item->options->product_discount ?? 0;
-        if ($discount_type === 'percentage') {
-            $discount_pct = min(100, max(0, (float) $discount_input)) / 100;
-            $discount_amount = round($this->unit_price[$row_id] * $discount_pct, 2);
-        }
-
-        $updatedCartItem = Cart::instance($this->cart_instance)->update($row_id, [
-            'price' => $this->unit_price[$row_id],
-            'unit_price' => $this->unit_price[$row_id],
-            'options' => array_merge($cart_item->options->toArray(), [
-                'unit_price' => $this->unit_price[$row_id],
-                'entered_unit_price' => $this->unit_price[$row_id],
-                'sub_total' => $allocated['sub_total'],
-                'sub_total_before_tax' => $allocated['sub_total_before_tax'],
-                'product_tax_amount' => $allocated['product_tax_amount'],
-                'product_discount' => $discount_amount,
-                'product_discount_input' => $discount_input,
-                'product_discount_type' => $discount_type,
-                'entered_product_discount_amount' => $discount_input,
-                'pricing_source' => 'manual_line_total',
-                // The committed manual total is authoritative: never reconstructed.
-                \App\Support\RowTotalRoundingCalculator::RECALC_FLAG => false,
-            ]),
-        ]);
-
-        $newRowId = $updatedCartItem->rowId;
-        $this->migrateRowKeys($row_id, $newRowId);
-
-        $this->line_total[$newRowId] = $allocated['sub_total'];
         $this->recalculateCart();
+        return true;
+    }
+
+    public function updateLineTotal($row_id, $product_id, mixed $explicitValue = null, ?int $expectedRevision = null): bool
+    {
+        $cart_item = $this->resolveCartItem((string) $row_id, $expectedRevision);
+        if (! $cart_item) {
+            return false;
+        }
+        $row_id = $cart_item->rowId;
+        $lineId = (string) (data_get($cart_item->options, self::CART_LINE_ID_OPTION) ?: $row_id);
+
+        $rawLineTotal = $explicitValue !== null
+            ? $explicitValue
+            : ($this->line_total[$row_id] ?? null);
+
+        if ($explicitValue !== null) {
+            $this->line_total[$row_id] = $explicitValue;
+        }
+
+        try {
+            $validatedTotal = $this->pricingCalculator()->parseNonNegativeDecimal(
+                $rawLineTotal,
+                'Total baris',
+                PurchaseLinePricingCalculator::MAX_LINE_TOTAL,
+                treatThreeDigitDotAsThousands: true,
+            );
+
+            $qty = ($this->cart_instance === 'purchase')
+                ? max(0.001, round((float) $cart_item->qty, 3))
+                : max(1, (int) $cart_item->qty);
+
+            $factor = (float) ($cart_item->options->conversion_factor ?? 1.0);
+            if ($factor <= 0) {
+                $factor = 1.0;
+            }
+
+            $taxId = $this->syncProductTaxState($cart_item);
+            $taxRatePercent = $this->resolveTaxRatePercent($taxId);
+
+            $discountType = strtolower((string) ($this->discount_type[$row_id] ?? $cart_item->options->product_discount_type ?? 'fixed'));
+            $rawDiscount = $this->item_discount[$row_id]
+                ?? $cart_item->options->product_discount_input
+                ?? $cart_item->options->entered_product_discount_amount
+                ?? $cart_item->options->product_discount
+                ?? 0;
+            $parsedDiscount = $this->pricingCalculator()->parseLocalizedNumber($rawDiscount, true);
+            $discountInput = $parsedDiscount !== null ? max(0.0, (float) $parsedDiscount) : 0.0;
+
+            $result = $this->pricingCalculator()->calculateFromLineTotal(
+                enteredQuantity: $qty,
+                manualLineTotal: (string) $validatedTotal,
+                conversionFactor: $factor,
+                discountType: $discountType,
+                enteredDiscountInput: $discountInput,
+                taxRatePercent: $taxRatePercent,
+                isTaxIncluded: $this->isPkp && (bool) $this->is_tax_included,
+            );
+        } catch (InvalidArgumentException $e) {
+            // Retain invalid pending input visibly; do not mutate cart values.
+            $this->invalidFields[$lineId] = [
+                'field' => 'line_total',
+                'message' => $e->getMessage(),
+            ];
+            $this->addError("line_total.{$row_id}", $e->getMessage());
+            session()->flash('message', $e->getMessage());
+            return false;
+        }
+
+        $this->applyPricingResult(
+            cartItem: $cart_item,
+            result: $result,
+            explicitEdit: true,
+            recalcFlag: false,
+        );
+
+        $this->recalculateCart();
+        return true;
+    }
+
+    /**
+     * Commit pending unit_price / line_total edits in user-edit order before the
+     * parent form submits. Returns validation status and the current cart revision
+     * so the parent Save call can verify no stale cart state is persisted.
+     *
+     * @param  array<int, array{lineId?: string, rowId?: string, productId?: int|string, field?: string, value?: mixed}>  $pendingEdits
+     * @return array{ok: bool, revision: int, errors: array<string, mixed>}
+     */
+    public function commitPendingEdits(array $pendingEdits = []): array
+    {
+        $allValid = true;
+
+        foreach ($pendingEdits as $edit) {
+            if (! is_array($edit)) {
+                continue;
+            }
+
+            $identifier = (string) ($edit['lineId'] ?? $edit['rowId'] ?? '');
+            $productId = (int) ($edit['productId'] ?? 0);
+            $field = (string) ($edit['field'] ?? '');
+            $value = $edit['value'] ?? null;
+
+            if ($identifier === '') {
+                continue;
+            }
+
+            if ($field === 'unit_price') {
+                if (! $this->updatePrice($identifier, $productId, $value)) {
+                    $allValid = false;
+                }
+            } elseif ($field === 'line_total') {
+                if (! $this->updateLineTotal($identifier, $productId, $value)) {
+                    $allValid = false;
+                }
+            }
+        }
+
+        return [
+            'ok' => $allValid && empty($this->invalidFields),
+            'revision' => $this->currentCartRevision(),
+            'errors' => $this->invalidFields,
+        ];
     }
 
     public function calculate(array $product, $new_price = null): array
@@ -1345,6 +1578,10 @@ class ProductCart extends Component
     public function recalculateCart()
     {
         foreach (Cart::instance($this->cart_instance)->content() as $item) {
+            $lineId = (string) data_get($item->options, self::CART_LINE_ID_OPTION, '');
+            if ($lineId !== '' && ($this->invalidFields[$lineId]['field'] ?? null) === 'line_total') {
+                continue;
+            }
             $this->line_total[$item->rowId] = $item->options->sub_total;
         }
 
@@ -1357,13 +1594,12 @@ class ProductCart extends Component
         $this->dispatch('shippingUpdated', $this->shipping);
     }
 
-    public function updateTax($row_id, $product_id, $selectedTaxId = null)
+    public function updateTax($row_id, $product_id, $selectedTaxId = null, ?int $expectedRevision = null)
     {
-        $cart_item = Cart::instance($this->cart_instance)->content()->get($row_id);
-        if (! $cart_item && $product_id) {
-            $cart_item = Cart::instance($this->cart_instance)->search(fn ($item) => $item->id == $product_id)->first();
+        $cart_item = $this->resolveCartItem((string) $row_id, $expectedRevision);
+        if (! $cart_item) {
+            return;
         }
-        if (!$cart_item) return;
         $row_id = $cart_item->rowId;
 
         // Normalize the explicit selected value so this handler does not depend on deferred state.
@@ -1371,68 +1607,103 @@ class ProductCart extends Component
         $this->product_tax[$row_id] = $tax_id;
 
         $exactUnitPrice = $this->resolveExactUnitPrice($cart_item);
-        $displayUnitPrice = round($exactUnitPrice, 2);
-        $pricingSource = $cart_item->options->pricing_source ?? 'manual';
+        $factor = (float) ($cart_item->options->conversion_factor ?? 1.0);
+        if ($factor <= 0) {
+            $factor = 1.0;
+        }
+        $pricingSource = strtolower((string) ($cart_item->options->pricing_source ?? PurchaseLinePricingCalculator::INTENT_MANUAL_UNIT_PRICE));
+        $nextPricingSource = $pricingSource === PurchaseLinePricingCalculator::INTENT_AUTOMATIC
+            ? PurchaseLinePricingCalculator::INTENT_AUTOMATIC
+            : PurchaseLinePricingCalculator::INTENT_MANUAL_UNIT_PRICE;
 
-        $updated_cart_data = $this->calculateSubtotalAndTax(
-            $exactUnitPrice,
-            $cart_item->qty,
-            $cart_item->options->product_discount ?? 0,
-            $tax_id,
-            $pricingSource
+        $discType = strtolower((string) ($cart_item->options->product_discount_type ?? $this->discount_type[$row_id] ?? 'fixed'));
+        $discountInput = (float) (
+            $cart_item->options->product_discount_input
+            ?? $cart_item->options->entered_product_discount_amount
+            ?? $this->item_discount[$row_id]
+            ?? $cart_item->options->product_discount
+            ?? 0
+        );
+        $canonicalUnitPrice = is_numeric($cart_item->options->canonical_unit_price ?? null) && (float) $cart_item->options->canonical_unit_price > 0
+            ? (float) $cart_item->options->canonical_unit_price
+            : null;
+
+        $result = $this->pricingCalculator()->calculateFromUnitPrice(
+            enteredQuantity: (float) $cart_item->qty,
+            enteredUnitPrice: $exactUnitPrice,
+            conversionFactor: $factor,
+            discountType: $discType,
+            enteredDiscountInput: $discountInput,
+            taxRatePercent: $this->resolveTaxRatePercent($tax_id),
+            isTaxIncluded: $this->isPkp && (bool) $this->is_tax_included,
+            pricingSource: $nextPricingSource,
+            isDiscountCapped: (bool) ($cart_item->options->is_discount_capped ?? false),
+            exactCanonicalUnitPrice: $canonicalUnitPrice,
         );
 
-        $updatedCartItem = Cart::instance($this->cart_instance)->update($row_id, [
-            'price' => $displayUnitPrice,
-            'unit_price' => $displayUnitPrice,
-            'options' => array_merge($cart_item->options->toArray(), [
-                'product_tax' => $tax_id,
-                'sub_total' => $updated_cart_data['sub_total'],
-                'sub_total_before_tax' => $updated_cart_data['sub_total_before_tax'],
-                'product_tax_amount' => $updated_cart_data['product_tax_amount'],
-                \App\Support\RowTotalRoundingCalculator::RECALC_FLAG => true,
-            ]),
-        ]);
-
-        $newRowId = $updatedCartItem->rowId;
-        $this->migrateRowKeys($row_id, $newRowId);
-
-        $this->line_total[$newRowId] = $updated_cart_data['sub_total'];
+        $updatedCartItem = $this->applyPricingResult(
+            cartItem: $cart_item,
+            result: $result,
+            extraOptions: ['product_tax' => $tax_id],
+            explicitEdit: true,
+            recalcFlag: true,
+        );
+        $this->product_tax[$updatedCartItem->rowId] = $tax_id;
         $this->recalculateCart();
     }
 
     public function handleTaxIncluded()
     {
-        $cart_items = Cart::instance($this->cart_instance)->content();
+        $cart_items = Cart::instance($this->cart_instance)->content()->values();
 
-        $this->dispatch('taxIncludedUpdated', $this->is_tax_included);
+        $this->dispatch('taxIncludedUpdated', (bool) $this->is_tax_included);
 
         foreach ($cart_items as $cart_item) {
-            $product_id = $cart_item->id;
             $row_id = $cart_item->rowId;
-
-            // Retrieve required data for calculations
-            $price = $cart_item->price;
-            $quantity = $cart_item->qty;
-            $discount = $cart_item->options->product_discount ?? 0;
+            $exactUnitPrice = $this->resolveExactUnitPrice($cart_item);
+            $factor = (float) ($cart_item->options->conversion_factor ?? 1.0);
+            if ($factor <= 0) {
+                $factor = 1.0;
+            }
             $tax_id = $this->syncProductTaxState($cart_item);
-            $pricingSource = $cart_item->options->pricing_source ?? 'manual';
+            $pricingSource = strtolower((string) ($cart_item->options->pricing_source ?? PurchaseLinePricingCalculator::INTENT_MANUAL_UNIT_PRICE));
+            $nextPricingSource = $pricingSource === PurchaseLinePricingCalculator::INTENT_AUTOMATIC
+                ? PurchaseLinePricingCalculator::INTENT_AUTOMATIC
+                : PurchaseLinePricingCalculator::INTENT_MANUAL_UNIT_PRICE;
 
-            // Calculate subtotal and tax using the helper function
-            $calculated = $this->calculateSubtotalAndTax($price, $quantity, $discount, $tax_id, $pricingSource);
+            $discType = strtolower((string) ($cart_item->options->product_discount_type ?? $this->discount_type[$row_id] ?? 'fixed'));
+            $discountInput = (float) (
+                $cart_item->options->product_discount_input
+                ?? $cart_item->options->entered_product_discount_amount
+                ?? $this->item_discount[$row_id]
+                ?? $cart_item->options->product_discount
+                ?? 0
+            );
+            $canonicalUnitPrice = is_numeric($cart_item->options->canonical_unit_price ?? null) && (float) $cart_item->options->canonical_unit_price > 0
+                ? (float) $cart_item->options->canonical_unit_price
+                : null;
 
-            // Update the cart item with the calculated values
-            Cart::instance($this->cart_instance)->update($row_id, [
-                'options' => array_merge($cart_item->options->toArray(), [
-                    'product_tax' => $tax_id,
-                    'sub_total' => $calculated['sub_total'],
-                    'sub_total_before_tax' => $calculated['sub_total_before_tax'],
-                    'product_tax_amount' => $calculated['product_tax_amount'],
-                    \App\Support\RowTotalRoundingCalculator::RECALC_FLAG => true,
-                ]),
-            ]);
+            $result = $this->pricingCalculator()->calculateFromUnitPrice(
+                enteredQuantity: (float) $cart_item->qty,
+                enteredUnitPrice: $exactUnitPrice,
+                conversionFactor: $factor,
+                discountType: $discType,
+                enteredDiscountInput: $discountInput,
+                taxRatePercent: $this->resolveTaxRatePercent($tax_id),
+                isTaxIncluded: $this->isPkp && (bool) $this->is_tax_included,
+                pricingSource: $nextPricingSource,
+                isDiscountCapped: (bool) ($cart_item->options->is_discount_capped ?? false),
+                exactCanonicalUnitPrice: $canonicalUnitPrice,
+            );
 
-            $this->line_total[$product_id] = $calculated['sub_total'];
+            $updatedCartItem = $this->applyPricingResult(
+                cartItem: $cart_item,
+                result: $result,
+                extraOptions: ['product_tax' => $tax_id],
+                explicitEdit: true,
+                recalcFlag: true,
+            );
+            $this->product_tax[$updatedCartItem->rowId] = $tax_id;
         }
 
         // Recalculate cart totals
@@ -1479,16 +1750,17 @@ class ProductCart extends Component
         $this->recalculateCart();
     }
 
-    public function updateUnit(string $rowId, string $unitKey): void
+    public function updateUnit(string $rowId, string $unitKey, ?int $expectedRevision = null): void
     {
         if ($this->monetaryOnly) {
             return;
         }
 
-        $cart_item = Cart::instance($this->cart_instance)->content()->get($rowId);
+        $cart_item = $this->resolveCartItem($rowId, $expectedRevision);
         if (! $cart_item) {
             return;
         }
+        $rowId = $cart_item->rowId;
 
         $units = $this->available_units[$rowId] ?? [];
         if (empty($units)) {
@@ -1626,58 +1898,41 @@ class ProductCart extends Component
         $productModel = Product::with('baseUnit')->find($cart_item->id);
         $baseUnitName = $productModel?->baseUnit?->name ?? 'PCS';
 
-        $calculated = $this->calculateSubtotalAndTax(
-            $newUnitPriceExact,
-            $newQty,
-            $newDiscountAmount,
-            $this->syncProductTaxState($cart_item),
-            'manual_unit_price'
+        $taxId = $this->syncProductTaxState($cart_item);
+        $result = $this->pricingCalculator()->calculateFromUnitPrice(
+            enteredQuantity: $newQty,
+            enteredUnitPrice: $newUnitPriceExact,
+            conversionFactor: $newFactorFloat,
+            discountType: $discType,
+            enteredDiscountInput: $newDiscountInput,
+            taxRatePercent: $this->resolveTaxRatePercent($taxId),
+            isTaxIncluded: $this->isPkp && (bool) $this->is_tax_included,
+            pricingSource: PurchaseLinePricingCalculator::INTENT_MANUAL_UNIT_PRICE,
+            isDiscountCapped: $isDiscountCapped,
+            exactCanonicalUnitPrice: $canonicalBaseUnitPrice,
         );
 
-        $updatedCartItem = Cart::instance($this->cart_instance)->update($rowId, [
-            'qty' => $newQty,
-            'price' => $newPriceDisplay,
-            'unit_price' => $newPriceDisplay,
-            'options' => array_merge($cart_item->options->toArray(), [
+        $updatedCartItem = $this->applyPricingResult(
+            cartItem: $cart_item,
+            result: $result,
+            extraOptions: [
                 'purchase_unit_id' => $selectedOption['unit_id'],
                 'product_unit_conversion_id' => $selectedOption['product_unit_conversion_id'],
                 'conversion_factor' => $newFactorFloat,
                 'unit_name' => $selectedOption['name'],
                 'base_unit_name' => $baseUnitName,
-                'entered_quantity' => $newQty,
-                // Carry the exact entered price, not the display-rounded one: at factor 1
-                // the entered price *is* the canonical cost, so rounding here would
-                // permanently lose precision for a repeating conversion price
-                // (100,000 / 3). Normalization re-derives cost from this value, and the
-                // rounded form remains what the input displays.
-                'entered_unit_price' => $newUnitPriceExact,
-                'unit_price' => $newUnitPriceExact,
-                'pricing_source' => 'manual_unit_price',
-                'entered_product_discount_amount' => $newDiscountInput,
+                'product_tax' => $taxId,
                 'product_discount' => $newDiscountAmount,
-                'product_discount_input' => $newDiscountInput,
-                'product_discount_type' => $discType,
-                'canonical_unit_price' => $canonicalBaseUnitPrice,
-                'is_discount_capped' => $isDiscountCapped,
-                'sub_total' => $calculated['sub_total'],
-                'sub_total_before_tax' => $calculated['sub_total_before_tax'],
-                'product_tax_amount' => $calculated['product_tax_amount'],
-                \App\Support\RowTotalRoundingCalculator::RECALC_FLAG => true,
-            ]),
-        ]);
+            ],
+            explicitEdit: true,
+            recalcFlag: true,
+            breakdownQty: $canonicalQtyBd->toFloat(),
+        );
 
         $newRowId = $updatedCartItem->rowId;
-
-        $this->migrateRowKeys($rowId, $newRowId);
-
-        $this->quantity[$newRowId] = $newQty;
-        $this->unit_price[$newRowId] = $newPriceDisplay;
         $this->selected_unit[$newRowId] = $unitKey;
         $this->available_units[$newRowId] = $units;
-        $this->discount_type[$newRowId] = $discType;
-        $this->item_discount[$newRowId] = round($newDiscountInput, 2);
-        $this->line_total[$newRowId] = $calculated['sub_total'];
-        $this->quantityBreakdowns[$newRowId] = $this->calculateConversionBreakdown((int) $cart_item->id, $canonicalQtyBd->toFloat());
+        $this->product_tax[$newRowId] = $taxId;
         $this->recalculateCart();
     }
 }

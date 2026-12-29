@@ -77,7 +77,7 @@
                                 min="0.001"
                                 class="form-control text-right"
                                 x-model="item.quantity"
-                                @input="updateItem(index)"
+                                @input="handleQuantityInput(index)"
                             >
                             <select
                                 class="form-control form-control-sm ml-1"
@@ -109,7 +109,7 @@
                                 type="number"
                                 class="form-control form-control-sm text-right"
                                 x-model="item.discount"
-                                @input="updateItem(index)"
+                                @input="handleDiscountInput(index)"
                                 :max="item.discount_type == 'percentage' ? 100 : undefined"
                                 min="0"
                                 step="0.01"
@@ -122,7 +122,7 @@
                             <select
                                 class="form-control form-control-sm"
                                 x-model="item.tax_id"
-                                @change="updateItem(index)"
+                                @change="handleTaxChange(index)"
                             >
                                 <option value="" :disabled="isPkp">{{ ($isPkp ?? false) ? 'Wajib Pilih Pajak' : 'Non Pajak' }}</option>
                                 <template x-for="tax in taxes" :key="tax.id">
@@ -181,7 +181,7 @@
                                     type="checkbox"
                                     class="form-check-input"
                                     x-model="isTaxIncluded"
-                                    @change="updateAllItems()"
+                                    @change="handleTaxIncludedChange()"
                                 >
                                 <label class="form-check-label">Termasuk Pajak</label>
                             </div>
@@ -345,6 +345,9 @@ function productCart() {
                 subtotalBeforeTax: 0,
                 total: 0,
                 total_display: this.formatRupiah(0),
+                pricing_intent: 'automatic',
+                manual_line_total: null,
+                committed_quantity: null,
                 validationError: null
             };
 
@@ -355,6 +358,7 @@ function productCart() {
 
         changeItemUnit(index, selectedKey) {
             const item = this.cart[index];
+            window.purchaseCalculatorHelper.reconcileManualTotalOnInputChange(item, 'unit');
             let newUnitId = item.base_unit_id;
             let newConvId = null;
             let newUnitName = item.base_unit_name;
@@ -403,19 +407,27 @@ function productCart() {
 
         updateItem(index, formatDisplay = false) {
             const item = this.cart[index];
-            const result = window.purchaseCalculator.calculateItemSubtotalAndTax(
-                item.unit_price,
-                item.quantity,
-                item.discount,
-                item.discount_type,
-                item.tax_id,
-                this.taxes,
-                this.isTaxIncluded
-            );
+            if (item.pricing_intent === 'manual_line_total' && item.manual_line_total !== null) {
+                const taxRate = item.tax_id ? (this.taxes.find(t => t.id == item.tax_id)?.value || 0) / 100 : 0;
+                const allocated = window.purchaseCalculatorHelper.allocateTaxFromTotal(item.manual_line_total, taxRate);
+                item.subtotalBeforeTax = allocated.subtotalBeforeTax;
+                item.taxAmount = allocated.taxAmount;
+                item.total = allocated.total;
+            } else {
+                const result = window.purchaseCalculator.calculateItemSubtotalAndTax(
+                    item.unit_price,
+                    item.quantity,
+                    item.discount,
+                    item.discount_type,
+                    item.tax_id,
+                    this.taxes,
+                    this.isTaxIncluded
+                );
 
-            item.subtotalBeforeTax = result.subtotalBeforeTax;
-            item.taxAmount = result.taxAmount;
-            item.total = result.total;
+                item.subtotalBeforeTax = result.subtotalBeforeTax;
+                item.taxAmount = result.taxAmount;
+                item.total = Math.round(result.total * 100) / 100;
+            }
 
             if (formatDisplay) {
                 item.unit_price_display = this.formatRupiah(item.unit_price);
@@ -441,6 +453,28 @@ function productCart() {
             this.emitCart();
         },
 
+        handleQuantityInput(index) {
+            window.purchaseCalculatorHelper.reconcileManualTotalOnInputChange(this.cart[index], 'quantity');
+            this.updateItem(index);
+        },
+
+        handleDiscountInput(index) {
+            window.purchaseCalculatorHelper.reconcileManualTotalOnInputChange(this.cart[index], 'discount');
+            this.updateItem(index);
+        },
+
+        handleTaxChange(index) {
+            window.purchaseCalculatorHelper.reconcileManualTotalOnInputChange(this.cart[index], 'tax');
+            this.updateItem(index);
+        },
+
+        handleTaxIncludedChange() {
+            this.cart.forEach((item) => {
+                window.purchaseCalculatorHelper.reconcileManualTotalOnInputChange(item, 'tax_included');
+            });
+            this.updateAllItems();
+        },
+
         updateAllItems() {
             this.cart.forEach((item, index) => {
                 this.updateItem(index);
@@ -455,6 +489,7 @@ function productCart() {
         },
 
         setDiscountType(index, type) {
+            window.purchaseCalculatorHelper.reconcileManualTotalOnInputChange(this.cart[index], 'discount');
             this.cart[index].discount_type = type;
             this.cart[index].discount = 0;
             this.updateItem(index);
@@ -512,13 +547,24 @@ function productCart() {
             const numericValue = this.parseCurrencyInput(rawValue);
             this.cart[index].unit_price = numericValue;
             this.cart[index].unit_price_display = rawValue;
+            this.cart[index].pricing_intent = 'manual_unit_price';
+            this.cart[index].manual_line_total = null;
             this.updateItem(index);
         },
 
         formatUnitPrice(index) {
-            const numericValue = this.parseCurrencyInput(this.cart[index].unit_price_display);
-            this.cart[index].unit_price = numericValue;
-            this.cart[index].unit_price_display = this.formatRupiah(numericValue);
+            const item = this.cart[index];
+            const validation = window.purchaseCalculatorHelper.validateUnitPriceInput(item.unit_price_display);
+            if (!validation.isValid) {
+                this.showValidationError(index, validation.error);
+                return;
+            }
+            const numericValue = Math.round(validation.numericValue * 100) / 100;
+            item.unit_price = numericValue;
+            item.unit_price_display = this.formatRupiah(numericValue);
+            item.pricing_intent = 'manual_unit_price';
+            item.manual_line_total = null;
+            item.validationError = null;
             this.updateItem(index, true);
         },
 
@@ -538,7 +584,7 @@ function productCart() {
                 return;
             }
 
-            const numericValue = validation.numericValue;
+            const numericValue = Math.round(validation.numericValue * 100) / 100;
 
             // Check 100% discount constraint: only allow zero total with 100% discount
             const taxRate = item.tax_id ? (this.taxes.find(t => t.id == item.tax_id)?.value || 0) / 100 : 0;
@@ -553,7 +599,7 @@ function productCart() {
                 }
             }
 
-            // Calculate new unit price from total
+            // Calculate new unit price from total using exact supported fractional quantity
             item.unit_price = window.purchaseCalculatorHelper.calculateUnitPriceFromTotal(
                 numericValue,
                 item.quantity,
@@ -563,6 +609,9 @@ function productCart() {
                 this.isTaxIncluded
             );
 
+            item.pricing_intent = 'manual_line_total';
+            item.manual_line_total = numericValue;
+            item.committed_quantity = Math.round((parseFloat(item.quantity) || 0) * 1000) / 1000;
             item.unit_price_display = this.formatRupiah(item.unit_price);
             item.validationError = null;
             this.updateItem(index, true);

@@ -17,7 +17,10 @@ window.purchaseCalculator = {
     calculateItemSubtotalAndTax(unitPrice, quantity, discount, discountType, taxId, taxes, isTaxIncluded) {
         // Validate inputs
         unitPrice = Math.max(0, parseFloat(unitPrice) || 0);
-        quantity = Math.max(1, parseInt(quantity) || 1);
+        const parsedQuantity = parseFloat(quantity);
+        quantity = Number.isFinite(parsedQuantity) && parsedQuantity > 0
+            ? Math.round(parsedQuantity * 1000) / 1000
+            : 1;
         discount = Math.max(0, parseFloat(discount) || 0);
 
         // Calculate discount amount

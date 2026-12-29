@@ -168,6 +168,8 @@ class PurchaseMonetaryEditService extends AbstractMonetaryEditService
     {
         $globalDiscount = is_numeric($input['global_discount'] ?? null) ? (float) $input['global_discount'] : 0.0;
         $discountType = $input['global_discount_type'] ?? 'percentage';
+        $isPkp = $this->resolveIsPkp($document);
+        $isTaxIncluded = $this->resolveIsTaxIncluded($document, $isPkp);
 
         return app(PurchaseNormalizer::class)->normalize([
             'discount_percentage' => $discountType === 'percentage' ? $globalDiscount : 0,
@@ -175,10 +177,42 @@ class PurchaseMonetaryEditService extends AbstractMonetaryEditService
             'shipping_amount' => $input['shipping'] ?? 0,
             // Paid amount comes from persisted state; this workflow never edits payments.
             'paid_amount' => $document->paid_amount,
-            // Header tax identity is protected, so it is carried through unchanged.
+            // Header tax identity and tax-inclusion interpretation are derived from the
+            // locked document and owning business, never from client request context.
             'tax_id' => $document->tax_id,
             'tax_percentage' => $document->tax_percentage,
-        ], collect($rows)->map(fn ($row) => $row->cartItem), $this->resolveIsPkp($document), (int) $document->setting_id, $document);
+            'is_tax_included' => $isTaxIncluded,
+        ], collect($rows)->map(fn ($row) => $row->cartItem), $isPkp, (int) $document->setting_id, $document);
+    }
+
+    /**
+     * Purchase-specific monetary payload extending the shared contract with
+     * entered monetary snapshots and pricing authority without altering Sales.
+     *
+     * @return array<string, mixed>
+     */
+    protected function detailMonetaryPayload(array $normalizedDetail): array
+    {
+        return array_merge(parent::detailMonetaryPayload($normalizedDetail), [
+            'entered_unit_price' => $normalizedDetail['entered_unit_price'] ?? $normalizedDetail['unit_price'],
+            'entered_product_discount_amount' => $normalizedDetail['entered_product_discount_amount'] ?? $normalizedDetail['product_discount_amount'],
+            'pricing_source' => $normalizedDetail['pricing_source'] ?? 'manual',
+        ]);
+    }
+
+    /**
+     * Skip persisting detail rows recognized as unchanged historical baselines so
+     * untouched rows retain their exact stored values (including null snapshots).
+     */
+    protected function persistDetails(array $rows, array $normalized): void
+    {
+        foreach ($rows as $index => $row) {
+            $normalizedDetail = $normalized['details'][$index];
+            if (! empty($normalizedDetail['_unchanged_historical'])) {
+                continue;
+            }
+            $row->detail->forceFill($this->detailMonetaryPayload($normalizedDetail))->save();
+        }
     }
 
     protected function persistHeader(Model $document, array $header, array $input): void

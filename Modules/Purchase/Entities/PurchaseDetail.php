@@ -60,7 +60,17 @@ class PurchaseDetail extends BaseModel
 
     /** Detail fields the standard monetary editor may write (see PurchaseMonetaryEditService). */
     public const MONETARY_FIELDS = [
-        'unit_price', 'price', 'product_discount_type', 'product_discount_amount', 'sub_total', 'product_tax_amount', 'tax_id', 'updated_at',
+        'unit_price',
+        'price',
+        'entered_unit_price',
+        'product_discount_type',
+        'product_discount_amount',
+        'entered_product_discount_amount',
+        'sub_total',
+        'product_tax_amount',
+        'tax_id',
+        'pricing_source',
+        'updated_at',
     ];
 
     protected static function boot()

@@ -117,14 +117,23 @@
         </div>
 
         <!-- Submit -->
+        @error('cart')
+            <div class="alert alert-danger mt-2">{{ $message }}</div>
+        @enderror
         <div class="mt-3">
-            <button type="button" class="btn btn-primary" 
+            <button type="button" class="btn btn-primary"
                 wire:loading.attr="disabled"
-                x-data
+                x-data="{ saving: false }"
+                :disabled="saving"
                 @click="
+                    if (saving) return;
+                    saving = true;
                     const supplierId = document.getElementById('purchase_supplier_id')?.value || null;
                     const paymentTerm = document.getElementById('purchase_payment_term')?.value || null;
-                    $wire.submit(supplierId, paymentTerm);
+                    const runSave = window.purchaseCartCommitCoordinator
+                        ? window.purchaseCartCommitCoordinator.saveFormWithCartCommit((revision) => $wire.submit(supplierId, paymentTerm, revision))
+                        : $wire.submit(supplierId, paymentTerm);
+                    Promise.resolve(runSave).finally(() => { saving = false; });
                 ">
                 <span wire:loading wire:target="submit" class="spinner-border spinner-border-sm mr-2" role="status" aria-hidden="true"></span>
                 <span wire:loading wire:target="submit">Memproses…</span>

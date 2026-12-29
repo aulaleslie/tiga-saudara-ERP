@@ -53,6 +53,55 @@ export const purchaseCalculatorHelper = {
   },
 
   /**
+   * Validate raw unit price input string before parsing
+   * Returns { isValid, error, numericValue }
+   */
+  validateUnitPriceInput(rawValue) {
+    if (rawValue === null || rawValue === undefined || rawValue === '' || rawValue.toString().trim() === '') {
+      return { isValid: false, error: 'Harga satuan harus diisi.', numericValue: null };
+    }
+
+    const cleaned = rawValue.toString().trim();
+    const validPattern = /^-?[\d.,]+$/;
+    if (!validPattern.test(cleaned)) {
+      return { isValid: false, error: 'Harga satuan harus berupa angka.', numericValue: null };
+    }
+
+    const numericValue = this.parseCurrencyInput(cleaned);
+    if (!Number.isFinite(numericValue)) {
+      return { isValid: false, error: 'Harga satuan tidak valid.', numericValue: null };
+    }
+    if (numericValue < 0) {
+      return { isValid: false, error: 'Harga satuan tidak boleh negatif.', numericValue: null };
+    }
+
+    return { isValid: true, error: null, numericValue };
+  },
+
+  /**
+   * Allocate DPP and tax from an exact committed total so DPP + tax === total.
+   */
+  allocateTaxFromTotal(totalAmount, taxRate) {
+    const total = Math.round((Number(totalAmount) || 0) * 100) / 100;
+    const rate = Number(taxRate) || 0;
+    if (rate <= 0 || total <= 0) {
+      return {
+        total,
+        subtotalBeforeTax: total,
+        taxAmount: 0,
+      };
+    }
+
+    const subtotalBeforeTax = Math.round((total / (1 + rate)) * 100) / 100;
+    const taxAmount = Math.round((total - subtotalBeforeTax) * 100) / 100;
+    return {
+      total,
+      subtotalBeforeTax,
+      taxAmount,
+    };
+  },
+
+  /**
    * Reverse-calculate unit price from total line amount
    * Matches window.purchaseCalculator.calculateItemSubtotalAndTax() contract.
    *
@@ -71,7 +120,10 @@ export const purchaseCalculatorHelper = {
    * Then reverse any fixed or percentage line discount to derive stored unit_price.
    */
   calculateUnitPriceFromTotal(totalAmount, qty, discount, discountType, taxRate, isTaxIncluded) {
-    const qtyEffective = Math.max(1, qty);
+    const parsedQty = parseFloat(qty);
+    const qtyEffective = Number.isFinite(parsedQty) && parsedQty > 0
+      ? Math.round(parsedQty * 1000) / 1000
+      : 1;
 
     // Calculate effective price per unit (after discount is applied)
     let effectivePrice;
@@ -101,6 +153,35 @@ export const purchaseCalculatorHelper = {
     }
 
     return Math.round(basePrice * 100) / 100;
+  },
+
+  /**
+   * Reconcile manual_line_total intent on subsequent pricing interactions in the Alpine cart.
+   *
+   * - Same-value quantity confirmation on a manual_line_total row preserves the exact committed total.
+   * - An actual quantity change, or any discount, tax, tax-inclusion, or unit change transitions
+   *   from manual_line_total to manual_unit_price and clears manual_line_total so forward calculation
+   *   preserves the established entered unit price (e.g. 25,000 / 2 = 12,500 -> qty 3 yields 37,500).
+   */
+  reconcileManualTotalOnInputChange(item, changeType) {
+    if (!item || item.pricing_intent !== 'manual_line_total') {
+      return item;
+    }
+
+    if (changeType === 'quantity') {
+      const currentQty = Math.round((parseFloat(item.quantity) || 0) * 1000) / 1000;
+      const committedQty = item.committed_quantity !== undefined && item.committed_quantity !== null
+        ? Math.round((parseFloat(item.committed_quantity) || 0) * 1000) / 1000
+        : null;
+      if (committedQty !== null && currentQty === committedQty) {
+        return item;
+      }
+    }
+
+    item.pricing_intent = 'manual_unit_price';
+    item.manual_line_total = null;
+    item.committed_quantity = null;
+    return item;
   }
 };
 

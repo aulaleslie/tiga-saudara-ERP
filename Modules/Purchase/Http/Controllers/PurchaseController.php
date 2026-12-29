@@ -171,27 +171,41 @@ class PurchaseController extends Controller
         $setting_id = session('setting_id');
         $isPkp = (bool) (Setting::query()->whereKey((int) $setting_id)->value('is_pkp') ?? false);
         if ($request->has('cart')) {
-            $cartItems = array_map(static function (array $cartItem): array {
-                $product = Product::find($cartItem['product_id'] ?? null);
+            $calculator = app(\Modules\Purchase\Services\PurchaseLinePricingCalculator::class);
+            $adaptedCartItems = [];
 
+            foreach ((array) $cartItems as $index => $cartItem) {
+                if (! is_array($cartItem)) {
+                    return redirect()->back()->withErrors(['cart' => 'Format item keranjang tidak valid.'])->withInput();
+                }
+
+                $product = Product::find($cartItem['product_id'] ?? null);
                 $flag = \App\Support\RowTotalRoundingCalculator::RECALC_FLAG;
 
-                // This endpoint accepts a client-built cart. Nothing the client
-                // sends about pricing authority or derived money is trusted:
-                //
-                //  - any client-supplied recalculation flag is discarded;
-                //  - derived totals are dropped so a forged sub_total cannot be
-                //    persisted verbatim;
-                //  - the row is forced to recalculate server-side.
-                //
-                // Manual pricing is not offered here, so a client cannot claim
-                // manual authority to bypass server-side recalculation either.
+                // Whitelist explicit pricing intent from client-cart adapter.
+                // Legacy payloads omitting `pricing_intent` default to `automatic`.
+                $rawIntent = $cartItem['pricing_intent'] ?? null;
+                $intent = $rawIntent === null || $rawIntent === ''
+                    ? \Modules\Purchase\Services\PurchaseLinePricingCalculator::INTENT_AUTOMATIC
+                    : strtolower(trim((string) $rawIntent));
+
+                if (! in_array($intent, \Modules\Purchase\Services\PurchaseLinePricingCalculator::VALID_INTENTS, true)) {
+                    return redirect()->back()
+                        ->withErrors(["cart.{$index}.pricing_intent" => 'Mode penetapan harga tidak valid.'])
+                        ->withInput();
+                }
+
+                // Discard all untrusted client-derived monetary, flag, and conversion fields.
+                // Derived prices, canonical costs, tax allocations, and conversion factors
+                // are always resolved server-side.
                 unset(
                     $cartItem[$flag],
                     $cartItem['sub_total'],
                     $cartItem['sub_total_before_tax'],
                     $cartItem['product_tax_amount'],
-                    $cartItem['pricing_source']
+                    $cartItem['pricing_source'],
+                    $cartItem['conversion_factor'],
+                    $cartItem['canonical_unit_price']
                 );
 
                 if (isset($cartItem['options']) && is_array($cartItem['options'])) {
@@ -200,18 +214,61 @@ class PurchaseController extends Controller
                         $cartItem['options']['sub_total'],
                         $cartItem['options']['sub_total_before_tax'],
                         $cartItem['options']['product_tax_amount'],
-                        $cartItem['options']['pricing_source']
+                        $cartItem['options']['pricing_source'],
+                        $cartItem['options']['conversion_factor'],
+                        $cartItem['options']['canonical_unit_price']
                     );
                 }
 
-                return array_merge($cartItem, [
-                    'product_name' => $product?->product_name ?? '',
-                    'product_code' => $product?->product_code ?? '',
-                    'price' => $cartItem['unit_price'] ?? 0,
-                    'pricing_source' => 'automatic',
-                    $flag => true,
-                ]);
-            }, (array) $cartItems);
+                try {
+                    if ($intent === \Modules\Purchase\Services\PurchaseLinePricingCalculator::INTENT_MANUAL_LINE_TOTAL) {
+                        $validatedTotal = $calculator->parseNonNegativeDecimal(
+                            $cartItem['manual_line_total'] ?? null,
+                            'Total baris',
+                            \Modules\Purchase\Services\PurchaseLinePricingCalculator::MAX_LINE_TOTAL,
+                            treatThreeDigitDotAsThousands: false,
+                        );
+                        $discountType = strtolower((string) ($cartItem['discount_type'] ?? 'fixed'));
+                        $discountVal = is_numeric($cartItem['discount'] ?? null) ? (float) $cartItem['discount'] : 0.0;
+                        if ($discountType === 'percentage' && $discountVal >= 100.0 && $validatedTotal->toFloat() > 0.0) {
+                            throw new \InvalidArgumentException('Total baris lebih dari 0 tidak dimungkinkan dengan diskon 100%.');
+                        }
+
+                        $adaptedCartItems[] = array_merge($cartItem, [
+                            'product_name' => $product?->product_name ?? '',
+                            'product_code' => $product?->product_code ?? '',
+                            'price' => 0,
+                            'unit_price' => 0,
+                            'manual_line_total' => $validatedTotal->toFloat(),
+                            'pricing_source' => \Modules\Purchase\Services\PurchaseLinePricingCalculator::INTENT_MANUAL_LINE_TOTAL,
+                            $flag => false,
+                        ]);
+                    } else {
+                        $validatedUnitPrice = $calculator->parseNonNegativeDecimal(
+                            $cartItem['unit_price'] ?? 0,
+                            'Harga satuan',
+                            \Modules\Purchase\Services\PurchaseLinePricingCalculator::MAX_UNIT_PRICE,
+                            treatThreeDigitDotAsThousands: false,
+                        );
+
+                        $adaptedCartItems[] = array_merge($cartItem, [
+                            'product_name' => $product?->product_name ?? '',
+                            'product_code' => $product?->product_code ?? '',
+                            'price' => $validatedUnitPrice->toFloat(),
+                            'unit_price' => $validatedUnitPrice->toFloat(),
+                            'entered_unit_price' => $validatedUnitPrice->toFloat(),
+                            'pricing_source' => $intent,
+                            $flag => $intent === \Modules\Purchase\Services\PurchaseLinePricingCalculator::INTENT_AUTOMATIC,
+                        ]);
+                    }
+                } catch (\InvalidArgumentException $e) {
+                    return redirect()->back()
+                        ->withErrors(['cart' => $e->getMessage()])
+                        ->withInput();
+                }
+            }
+
+            $cartItems = $adaptedCartItems;
         }
 
         if ($isPkp) {
